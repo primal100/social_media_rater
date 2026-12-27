@@ -25,6 +25,8 @@
     highlightThresholdVal: document.getElementById('highlightThresholdVal'),
     repetitivenessHighlightThreshold: document.getElementById('repetitivenessHighlightThreshold'),
     repetitivenessHighlightThresholdVal: document.getElementById('repetitivenessHighlightThresholdVal'),
+    aiGeneratedHighlightThreshold: document.getElementById('aiGeneratedHighlightThreshold'),
+    aiGeneratedHighlightThresholdVal: document.getElementById('aiGeneratedHighlightThresholdVal'),
     autoDismissEnabled: document.getElementById('autoDismissEnabled'),
     autoSettings: document.getElementById('auto-settings'),
     engagementFarmingThreshold: document.getElementById('engagementFarmingThreshold'),
@@ -33,6 +35,8 @@
     ragebaitThresholdVal: document.getElementById('ragebaitThresholdVal'),
     abusiveThreshold: document.getElementById('abusiveThreshold'),
     abusiveThresholdVal: document.getElementById('abusiveThresholdVal'),
+    aiSlopThreshold: document.getElementById('aiSlopThreshold'),
+    aiSlopThresholdVal: document.getElementById('aiSlopThresholdVal'),
     autoDismissDelayMs: document.getElementById('autoDismissDelayMs'),
     skipDetailFocalPost: document.getElementById('skipDetailFocalPost'),
 
@@ -89,6 +93,10 @@
     els.repetitivenessHighlightThresholdVal.textContent =
       currentSettings.repetitivenessHighlightThreshold;
 
+    els.aiGeneratedHighlightThreshold.value = currentSettings.aiGeneratedHighlightThreshold;
+    els.aiGeneratedHighlightThresholdVal.textContent =
+      currentSettings.aiGeneratedHighlightThreshold;
+
     els.autoDismissEnabled.checked = Boolean(currentSettings.autoDismissEnabled);
     els.autoSettings.classList.toggle('disabled', !currentSettings.autoDismissEnabled);
 
@@ -100,6 +108,9 @@
 
     els.abusiveThreshold.value = currentSettings.abusiveThreshold;
     els.abusiveThresholdVal.textContent = currentSettings.abusiveThreshold;
+
+    els.aiSlopThreshold.value = currentSettings.aiSlopThreshold;
+    els.aiSlopThresholdVal.textContent = currentSettings.aiSlopThreshold;
 
     els.autoDismissDelayMs.value = String(currentSettings.autoDismissDelayMs);
     els.skipDetailFocalPost.checked = Boolean(currentSettings.skipDetailFocalPost);
@@ -361,6 +372,8 @@
         `Ragebait: ${s.ragebait}/100`,
         `Repetitiveness: ${s.repetitiveness}/100`,
         `Abusive: ${s.abusive ?? 0}/100`,
+        `AI Slop: ${s.ai_slop ?? 0}/100`,
+        `AI-Generated: ${s.ai_generated ?? 0}/100`,
         `Reason: ${s.reason}`,
         `Highlight: ${decision.shouldHighlight ? decision.primaryCategory : 'none'}`,
         `Auto-dismiss: ${decision.shouldAutoDismiss ? `YES (${decision.autoDismissReason})` : 'no'}`
@@ -410,9 +423,11 @@
     const sliderMap = [
       ['highlightThreshold', 'highlightThresholdVal'],
       ['repetitivenessHighlightThreshold', 'repetitivenessHighlightThresholdVal'],
+      ['aiGeneratedHighlightThreshold', 'aiGeneratedHighlightThresholdVal'],
       ['engagementFarmingThreshold', 'engagementFarmingThresholdVal'],
       ['ragebaitThreshold', 'ragebaitThresholdVal'],
-      ['abusiveThreshold', 'abusiveThresholdVal']
+      ['abusiveThreshold', 'abusiveThresholdVal'],
+      ['aiSlopThreshold', 'aiSlopThresholdVal']
     ];
 
     for (const [key, valKey] of sliderMap) {

@@ -582,7 +582,9 @@
       'nanox-highlight-abusive',
       'nanox-highlight-ragebait',
       'nanox-highlight-engagement_farming',
+      'nanox-highlight-ai_slop',
       'nanox-highlight-repetitiveness',
+      'nanox-highlight-ai_generated',
       'nanox-severity-high',
       'nanox-severity-medium',
       'nanox-dim-repetitive'
@@ -602,6 +604,14 @@
     } else if (category === 'abusive') {
       if (score >= 70) pill.classList.add('nanox-pill-abu-high');
       else if (score >= 45) pill.classList.add('nanox-pill-abu-mid');
+      else pill.classList.add('nanox-pill-low');
+    } else if (category === 'ai_slop') {
+      if (score >= 70) pill.classList.add('nanox-pill-slop-high');
+      else if (score >= 45) pill.classList.add('nanox-pill-slop-mid');
+      else pill.classList.add('nanox-pill-low');
+    } else if (category === 'ai_generated') {
+      if (score >= 70) pill.classList.add('nanox-pill-aig-high');
+      else if (score >= 45) pill.classList.add('nanox-pill-aig-mid');
       else pill.classList.add('nanox-pill-low');
     } else {
       if (score >= 70) pill.classList.add('nanox-pill-high');
@@ -666,7 +676,9 @@
       'nanox-highlight-abusive',
       'nanox-highlight-ragebait',
       'nanox-highlight-engagement_farming',
+      'nanox-highlight-ai_slop',
       'nanox-highlight-repetitiveness',
+      'nanox-highlight-ai_generated',
       'nanox-severity-high',
       'nanox-severity-medium',
       'nanox-dim-repetitive'
@@ -718,16 +730,24 @@
     const abuScore = scores.abusive ?? 0;
     const abuPill = createPill('ABU', abuScore, 'abusive');
     abuPill.title = `Abusive: ${abuScore}/100`;
+    const slopScore = scores.ai_slop ?? 0;
+    const slopPill = createPill('SLOP', slopScore, 'ai_slop');
+    slopPill.title = `AI Slop: ${slopScore}/100`;
+    const aigScore = scores.ai_generated ?? 0;
+    const aigPill = createPill('AIG', aigScore, 'ai_generated');
+    aigPill.title = `AI-Generated: ${aigScore}/100`;
 
     pills.appendChild(efPill);
     pills.appendChild(rbPill);
     pills.appendChild(repPill);
     pills.appendChild(abuPill);
+    pills.appendChild(slopPill);
+    pills.appendChild(aigPill);
 
     const reason = document.createElement('span');
     reason.className = 'nanox-reason';
     reason.textContent = scores.reason;
-    reason.title = `${scores.reason} (EF ${scores.engagement_farming}, RB ${scores.ragebait}, REP ${scores.repetitiveness}, ABU ${abuScore})`;
+    reason.title = `${scores.reason} (EF ${scores.engagement_farming}, RB ${scores.ragebait}, REP ${scores.repetitiveness}, ABU ${abuScore}, SLOP ${slopScore}, AIG ${aigScore})`;
 
     const actions = document.createElement('span');
     actions.className = 'nanox-actions';

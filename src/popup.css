@@ -298,6 +298,8 @@ code {
 .val-amber { color: var(--amber); }
 .val-red { color: var(--red); }
 .val-rose { color: #f43f5e; }
+.val-cyan { color: #06b6d4; }
+.val-blue { color: #60a5fa; }
 
 input[type="range"] {
   width: 100%;

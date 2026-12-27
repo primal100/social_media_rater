@@ -152,6 +152,8 @@
     const rb = clampScore(parsed.ragebait ?? parsed.rage_bait ?? 0);
     let rep = clampScore(parsed.repetitiveness ?? parsed.repetitive ?? 0);
     const abu = clampScore(parsed.abusive ?? parsed.abuse ?? 0);
+    const aiSlop = clampScore(parsed.ai_slop ?? parsed.aiSlop ?? 0);
+    const aiGen = clampScore(parsed.ai_generated ?? parsed.aiGenerated ?? 0);
 
     // Ensure strong lexical duplication in the current feed is reflected in repetitiveness
     const sim = clampScore(feedSimilarity);
@@ -171,6 +173,8 @@
       ragebait: rb,
       repetitiveness: rep,
       abusive: abu,
+      ai_slop: aiSlop,
+      ai_generated: aiGen,
       reason
     };
   }
@@ -262,6 +266,8 @@
     const rbInfo = scoreFromDecisionEntry(result.ragebait);
     const repInfo = scoreFromDecisionEntry(result.repetitiveness);
     const abuInfo = scoreFromDecisionEntry(result.abusive);
+    const aiSlopInfo = scoreFromDecisionEntry(result.ai_slop);
+    const aiGenInfo = scoreFromDecisionEntry(result.ai_generated);
 
     let repScore = repInfo.score;
     const sim = clampScore(feedSimilarity);
@@ -273,7 +279,9 @@
       { name: 'abusive', score: abuInfo.score, label: abuInfo.label, confidence: abuInfo.confidence },
       { name: 'ragebait', score: rbInfo.score, label: rbInfo.label, confidence: rbInfo.confidence },
       { name: 'engagement farming', score: efInfo.score, label: efInfo.label, confidence: efInfo.confidence },
-      { name: 'repetitiveness', score: repScore, label: scoreToBucketLabel(repScore), confidence: repInfo.confidence }
+      { name: 'AI slop', score: aiSlopInfo.score, label: aiSlopInfo.label, confidence: aiSlopInfo.confidence },
+      { name: 'repetitiveness', score: repScore, label: scoreToBucketLabel(repScore), confidence: repInfo.confidence },
+      { name: 'AI-generated', score: aiGenInfo.score, label: aiGenInfo.label, confidence: aiGenInfo.confidence }
     ]
       .filter((item) => item.score >= 38)
       .sort((a, b) => b.score - a.score);
@@ -291,7 +299,9 @@
         efInfo.confidence,
         rbInfo.confidence,
         repInfo.confidence,
-        abuInfo.confidence
+        abuInfo.confidence,
+        aiSlopInfo.confidence,
+        aiGenInfo.confidence
       ].filter((c) => c !== null);
       const avgConf = confs.length
         ? Math.round((confs.reduce((a, b) => a + b, 0) / confs.length) * 100)
@@ -307,6 +317,8 @@
       ragebait: rbInfo.score,
       repetitiveness: repScore,
       abusive: abuInfo.score,
+      ai_slop: aiSlopInfo.score,
+      ai_generated: aiGenInfo.score,
       reason: truncate(reason, 160)
     };
   }
@@ -319,21 +331,28 @@
     const rb = clampScore(scores.ragebait);
     const rep = clampScore(scores.repetitiveness);
     const abu = clampScore(scores.abusive);
+    const aiSlop = clampScore(scores.ai_slop);
+    const aiGen = clampScore(scores.ai_generated);
 
     const highlightThreshold = clampScore(settings.highlightThreshold ?? 45);
     const repHighlightThreshold = clampScore(
       settings.repetitivenessHighlightThreshold ?? highlightThreshold
     );
+    const aiGenHighlightThreshold = clampScore(
+      settings.aiGeneratedHighlightThreshold ?? 55
+    );
     const efDismissThreshold = clampScore(settings.engagementFarmingThreshold ?? 75);
     const rbDismissThreshold = clampScore(settings.ragebaitThreshold ?? 75);
     const abuDismissThreshold = clampScore(settings.abusiveThreshold ?? 75);
+    const aiSlopDismissThreshold = clampScore(settings.aiSlopThreshold ?? 75);
 
     const triggersEfDismiss = ef >= efDismissThreshold;
     const triggersRbDismiss = rb >= rbDismissThreshold;
     const triggersAbuDismiss = abu >= abuDismissThreshold;
+    const triggersAiSlopDismiss = aiSlop >= aiSlopDismissThreshold;
     const shouldAutoDismiss = Boolean(
       settings.autoDismissEnabled &&
-        (triggersEfDismiss || triggersRbDismiss || triggersAbuDismiss)
+        (triggersEfDismiss || triggersRbDismiss || triggersAbuDismiss || triggersAiSlopDismiss)
     );
 
     const triggeredReasons = [];
@@ -342,22 +361,32 @@
     if (triggersEfDismiss) {
       triggeredReasons.push(`engagement farming (${ef} >= ${efDismissThreshold})`);
     }
+    if (triggersAiSlopDismiss) {
+      triggeredReasons.push(`AI slop (${aiSlop} >= ${aiSlopDismissThreshold})`);
+    }
 
-    // Determine dominant highlight category
+    // Determine dominant highlight category (ai_slop supersedes generic ai_generated when triggered)
     const candidates = [
-      { category: 'abusive', score: abu, threshold: highlightThreshold, priority: 4 },
-      { category: 'ragebait', score: rb, threshold: highlightThreshold, priority: 3 },
-      { category: 'engagement_farming', score: ef, threshold: highlightThreshold, priority: 2 },
-      { category: 'repetitiveness', score: rep, threshold: repHighlightThreshold, priority: 1 }
+      { category: 'abusive', score: abu, threshold: highlightThreshold, priority: 6 },
+      { category: 'ragebait', score: rb, threshold: highlightThreshold, priority: 5 },
+      { category: 'engagement_farming', score: ef, threshold: highlightThreshold, priority: 4 },
+      { category: 'ai_slop', score: aiSlop, threshold: highlightThreshold, priority: 3 },
+      { category: 'repetitiveness', score: rep, threshold: repHighlightThreshold, priority: 2 },
+      { category: 'ai_generated', score: aiGen, threshold: aiGenHighlightThreshold, priority: 1 }
     ].filter((c) => c.score >= c.threshold);
 
-    candidates.sort((a, b) => {
+    const hasAiSlop = candidates.some((c) => c.category === 'ai_slop');
+    const filteredCandidates = hasAiSlop
+      ? candidates.filter((c) => c.category !== 'ai_generated')
+      : candidates;
+
+    filteredCandidates.sort((a, b) => {
       if (b.score !== a.score) return b.score - a.score;
       return b.priority - a.priority;
     });
 
-    const primaryCategory = candidates.length > 0 ? candidates[0].category : 'clean';
-    const maxScore = Math.max(ef, rb, rep, abu);
+    const primaryCategory = filteredCandidates.length > 0 ? filteredCandidates[0].category : 'clean';
+    const maxScore = Math.max(ef, rb, rep, abu, aiSlop, aiGen);
 
     let severity = 'low';
     if (maxScore >= 75) {
@@ -377,6 +406,7 @@
       triggersEfDismiss,
       triggersRbDismiss,
       triggersAbuDismiss,
+      triggersAiSlopDismiss,
       autoDismissReason: triggeredReasons.join(' & ')
     };
   }

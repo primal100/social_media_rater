@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Nano Feed Guard (X & Facebook)",
   "version": "1.1.0",
-  "description": "Uses Chrome's built-in DecisionModel / Gemini Nano AI to rate X and Facebook posts for engagement farming, ragebait, repetitiveness, and abusive content, highlight them, and optionally auto-dismiss.",
+  "description": "Uses Chrome's built-in DecisionModel / Gemini Nano AI to rate X and Facebook posts for engagement farming, ragebait, repetitiveness, abusive content, AI slop, and AI-generated text, highlight them, and optionally auto-dismiss.",
   "permissions": [
     "storage",
     "offscreen"

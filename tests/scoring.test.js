@@ -12,6 +12,8 @@ test('parseModelResponse parses strict JSON and clamps out-of-range values', () 
     ragebait: -10,
     repetitiveness: 42.6,
     abusive: 105,
+    ai_slop: 88.4,
+    ai_generated: 91,
     reason: 'Reply bait giveaway.'
   });
   const parsed = scoring.parseModelResponse(raw, 0);
@@ -20,6 +22,8 @@ test('parseModelResponse parses strict JSON and clamps out-of-range values', () 
     ragebait: 0,
     repetitiveness: 43,
     abusive: 100,
+    ai_slop: 88,
+    ai_generated: 91,
     reason: 'Reply bait giveaway.'
   });
 });
@@ -117,6 +121,40 @@ test('evaluateDecision highlights dominant category and triggers auto-dismiss on
   assert.equal(abuDecision.triggersAbuDismiss, true);
   assert.match(abuDecision.autoDismissReason, /abusive \(80 >= 75\)/);
 
+  // High AI slop -> cyan highlight (supersedes generic ai_generated) & auto-dismiss
+  const slopDecision = scoring.evaluateDecision(
+    {
+      engagement_farming: 30,
+      ragebait: 0,
+      repetitiveness: 40,
+      abusive: 0,
+      ai_slop: 88,
+      ai_generated: 92
+    },
+    baseSettings
+  );
+  assert.equal(slopDecision.primaryCategory, 'ai_slop');
+  assert.equal(slopDecision.shouldHighlight, true);
+  assert.equal(slopDecision.shouldAutoDismiss, true);
+  assert.equal(slopDecision.triggersAiSlopDismiss, true);
+  assert.match(slopDecision.autoDismissReason, /AI slop \(88 >= 75\)/);
+
+  // High AI-generated ONLY (useful AI-drafted post, low slop) -> highlight only, NO auto-dismiss
+  const aigOnlyDecision = scoring.evaluateDecision(
+    {
+      engagement_farming: 5,
+      ragebait: 0,
+      repetitiveness: 10,
+      abusive: 0,
+      ai_slop: 15,
+      ai_generated: 85
+    },
+    baseSettings
+  );
+  assert.equal(aigOnlyDecision.primaryCategory, 'ai_generated');
+  assert.equal(aigOnlyDecision.shouldHighlight, true);
+  assert.equal(aigOnlyDecision.shouldAutoDismiss, false);
+
   // High repetitiveness ONLY -> highlight & dim, do NOT auto-dismiss
   const repDecision = scoring.evaluateDecision(
     { engagement_farming: 20, ragebait: 10, repetitiveness: 92, abusive: 5 },
@@ -192,6 +230,20 @@ test('parseDecisionModelResult computes calibrated expected scores from option p
       score: 0.95,
       confidence: 0.94,
       probabilities: { none: 0.0, low: 0.0, moderate: 0.0, high: 0.2, extreme: 0.8 }
+    },
+    ai_slop: {
+      id: 'ai_slop',
+      label: 'high',
+      score: 0.75,
+      confidence: 0.81,
+      probabilities: { none: 0.0, low: 0.0, moderate: 0.2, high: 0.6, extreme: 0.2 }
+    },
+    ai_generated: {
+      id: 'ai_generated',
+      label: 'high',
+      score: 0.82,
+      confidence: 0.85,
+      probabilities: { none: 0.0, low: 0.0, moderate: 0.0, high: 0.6, extreme: 0.4 }
     }
   };
 
@@ -204,6 +256,10 @@ test('parseDecisionModelResult computes calibrated expected scores from option p
   assert.equal(parsed.repetitiveness, 50);
   // Expected ABU = 0.2*75 + 0.8*100 = 95
   assert.equal(parsed.abusive, 95);
+  // Expected SLOP = 0.2*50 + 0.6*75 + 0.2*100 = 75
+  assert.equal(parsed.ai_slop, 75);
+  // Expected AIG = 0.6*75 + 0.4*100 = 85
+  assert.equal(parsed.ai_generated, 85);
   assert.match(parsed.reason, /DecisionModel: extreme abusive \(94% conf\)/);
 });
 
@@ -222,10 +278,17 @@ test('parseDecisionModelResult handles scalar score fallback, label fallback, an
   assert.match(parsed.reason, /extreme ragebait \(91% conf\)/);
 });
 
-test('DECISION_MODEL_QUESTIONS defines all four score dimensions with 5 ordered options', () => {
-  assert.equal(constants.DECISION_MODEL_QUESTIONS.length, 4);
+test('DECISION_MODEL_QUESTIONS defines all six score dimensions with 5 ordered options', () => {
+  assert.equal(constants.DECISION_MODEL_QUESTIONS.length, 6);
   const ids = constants.DECISION_MODEL_QUESTIONS.map((q) => q.id);
-  assert.deepEqual(ids, ['engagement_farming', 'ragebait', 'repetitiveness', 'abusive']);
+  assert.deepEqual(ids, [
+    'engagement_farming',
+    'ragebait',
+    'repetitiveness',
+    'abusive',
+    'ai_slop',
+    'ai_generated'
+  ]);
   for (const q of constants.DECISION_MODEL_QUESTIONS) {
     assert.equal(q.type, 'score');
     assert.equal(q.options.length, 5);
