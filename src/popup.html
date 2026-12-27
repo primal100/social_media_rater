@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nano Feed Guard</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="title-row">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>Nano Feed Guard</h1>
+        <p class="subtitle">On-device AI classifier for X &amp; Facebook</p>
+      </div>
+    </div>
+    <label class="switch" title="Enable or disable scanning on X and Facebook">
+      <input type="checkbox" id="enabled" />
+      <span class="slider"></span>
+    </label>
+  </header>
+
+  <section class="card ai-card">
+    <div class="ai-row">
+      <div class="ai-status-wrap">
+        <span id="ai-dot" class="status-dot status-unknown"></span>
+        <span id="ai-status-label" class="ai-status-label">Checking on-device AI…</span>
+      </div>
+      <button id="init-ai-btn" class="btn btn-primary" type="button" hidden>Download Model</button>
+    </div>
+    <div class="select-row">
+      <label for="modelBackend">AI Engine</label>
+      <select id="modelBackend">
+        <option value="auto">Auto (DecisionModel → Prompt API)</option>
+        <option value="decision_model">Decisions API (DecisionModel)</option>
+        <option value="prompt_api">Prompt API (LanguageModel)</option>
+      </select>
+    </div>
+    <p id="ai-detail" class="hint"></p>
+    <div id="download-progress-wrap" class="progress-wrap" hidden>
+      <div class="progress-track">
+        <div id="download-progress-fill" class="progress-fill"></div>
+      </div>
+      <span id="download-progress-text" class="progress-text">0%</span>
+    </div>
+    <div id="flags-help" class="flags-help" hidden>
+      Enable in Chrome: <code>chrome://flags/#decisions-api</code> (fast logit scoring) or
+      <code>chrome://flags/#prompt-api-for-gemini-nano</code> +
+      <code>chrome://flags/#optimization-guide-on-device-model</code> (BypassPerfRequirement), then restart Chrome.
+    </div>
+  </section>
+
+  <section class="card stats-card">
+    <div class="stat">
+      <span id="stat-analyzed" class="stat-val">0</span>
+      <span class="stat-lbl">Rated</span>
+    </div>
+    <div class="stat">
+      <span id="stat-highlighted" class="stat-val">0</span>
+      <span class="stat-lbl">Highlighted</span>
+    </div>
+    <div class="stat">
+      <span id="stat-dismissed" class="stat-val">0</span>
+      <span class="stat-lbl">Auto-Dismissed</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Platforms &amp; Display</h2>
+    <div class="platform-row">
+      <label class="platform-chip">
+        <input type="checkbox" id="enableX" />
+        <span>X (Twitter)</span>
+      </label>
+      <label class="platform-chip">
+        <input type="checkbox" id="enableFacebook" />
+        <span>Facebook</span>
+      </label>
+    </div>
+    <label class="toggle-row">
+      <span>Show inline rating pills</span>
+      <input type="checkbox" id="showBadges" />
+    </label>
+    <label class="toggle-row">
+      <span>Highlight flagged posts</span>
+      <input type="checkbox" id="highlightPosts" />
+    </label>
+    <label class="toggle-row">
+      <span>Dim repetitive posts</span>
+      <input type="checkbox" id="dimRepetitivePosts" />
+    </label>
+
+    <div class="range-row">
+      <div class="range-header">
+        <label for="highlightThreshold">Highlight threshold</label>
+        <span id="highlightThresholdVal" class="range-val">45</span>
+      </div>
+      <input type="range" id="highlightThreshold" min="15" max="95" step="5" />
+    </div>
+
+    <div class="range-row">
+      <div class="range-header">
+        <label for="repetitivenessHighlightThreshold">Repetitiveness highlight threshold</label>
+        <span id="repetitivenessHighlightThresholdVal" class="range-val">55</span>
+      </div>
+      <input type="range" id="repetitivenessHighlightThreshold" min="15" max="95" step="5" />
+    </div>
+  </section>
+
+  <section class="card auto-card">
+    <div class="section-header">
+      <h2>Auto-Dismiss Posts</h2>
+      <label class="switch switch-sm">
+        <input type="checkbox" id="autoDismissEnabled" />
+        <span class="slider"></span>
+      </label>
+    </div>
+    <p class="hint">
+      Clicks <code>...</code> &rarr; <strong>Not interested</strong> (X) or <strong>Not interested / Show less / Hide post</strong> (Facebook) when a post meets any threshold below.
+    </p>
+
+    <div id="auto-settings" class="auto-settings">
+      <div class="range-row">
+        <div class="range-header">
+          <label for="engagementFarmingThreshold">Engagement Farming threshold</label>
+          <span id="engagementFarmingThresholdVal" class="range-val val-amber">75</span>
+        </div>
+        <input type="range" id="engagementFarmingThreshold" min="30" max="100" step="5" />
+      </div>
+
+      <div class="range-row">
+        <div class="range-header">
+          <label for="ragebaitThreshold">Ragebait threshold</label>
+          <span id="ragebaitThresholdVal" class="range-val val-red">75</span>
+        </div>
+        <input type="range" id="ragebaitThreshold" min="30" max="100" step="5" />
+      </div>
+
+      <div class="range-row">
+        <div class="range-header">
+          <label for="abusiveThreshold">Abusive threshold</label>
+          <span id="abusiveThresholdVal" class="range-val val-rose">75</span>
+        </div>
+        <input type="range" id="abusiveThreshold" min="30" max="100" step="5" />
+      </div>
+
+      <div class="select-row">
+        <label for="autoDismissDelayMs">Undo countdown before click</label>
+        <select id="autoDismissDelayMs">
+          <option value="0">Instant (0s)</option>
+          <option value="1500">1.5 seconds</option>
+          <option value="3000">3 seconds</option>
+          <option value="5000">5 seconds</option>
+        </select>
+      </div>
+
+      <label class="toggle-row">
+        <span>Skip focal post when viewing a single post page</span>
+        <input type="checkbox" id="skipDetailFocalPost" />
+      </label>
+    </div>
+  </section>
+
+  <details class="card test-card">
+    <summary>Test On-Device Decision Model</summary>
+    <textarea
+      id="test-input"
+      rows="3"
+      placeholder="Paste a sample X or Facebook post to see how the model scores it…"
+    ></textarea>
+    <div class="test-actions">
+      <button id="test-run-btn" class="btn btn-primary" type="button">Score Post</button>
+    </div>
+    <div id="test-result" class="test-result" hidden></div>
+  </details>
+
+  <footer class="footer">
+    <button id="rescan-btn" class="btn btn-secondary" type="button">Re-scan Feed Tabs</button>
+    <button id="reset-stats-btn" class="btn btn-secondary" type="button">Reset Stats</button>
+  </footer>
+
+  <script src="shared/constants.js"></script>
+  <script src="shared/scoring.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

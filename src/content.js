@@ -1,0 +1,1197 @@
+(function () {
+  'use strict';
+
+  const {
+    DEFAULT_SETTINGS,
+    MESSAGE_TYPES,
+    NOT_INTERESTED_LABELS,
+    FACEBOOK_DISMISS_LABELS
+  } = globalThis.NanoX.constants;
+  const { findMostSimilarRecentPost, evaluateDecision, getDismissLabelPriority } =
+    globalThis.NanoX.scoring;
+
+  const MAX_CACHE_ENTRIES = 500;
+  const MAX_RECENT_POSTS = 30;
+  const MENU_WAIT_TIMEOUT_MS = 1800;
+  const DISMISS_COOLDOWN_MS = 500;
+
+  function detectPlatform() {
+    const host = (window.location.hostname || '').toLowerCase();
+    if (/(^|\.)facebook\.com$/.test(host)) return 'facebook';
+    if (/(^|\.)(x|twitter)\.com$/.test(host)) return 'x';
+    return null;
+  }
+
+  const PLATFORM = detectPlatform();
+  if (!PLATFORM) return;
+
+  let settings = { ...DEFAULT_SETTINGS };
+  let aiReadyState = 'unknown'; // 'available' | 'downloadable' | 'downloading' | 'unavailable' | 'unknown'
+  let setupToastShown = false;
+
+  // postId -> { scores, model, timestamp, feedSimilarity }
+  const scoreCache = new Map();
+  // postId -> Promise (in-flight analysis)
+  const inFlightRequests = new Map();
+  // Rolling feed window for repetitiveness comparison
+  const recentPosts = [];
+  // Tracking auto-dismiss lifecycle per postId
+  const dismissedPostIds = new Set();
+  const cancelledPostIds = new Set();
+  const dismissUnavailablePostIds = new Set();
+  const pendingAutoDismissTimers = new Map();
+
+  // Track observed and already-hydrated post elements
+  const observedElements = new WeakSet();
+  const hydratedElements = new WeakSet();
+  // Map of active post element -> postData for live settings re-evaluation
+  const elementPostMap = new WeakMap();
+
+  // Serialized queue for clicking "..." -> dismiss item
+  let dismissQueue = Promise.resolve();
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function simpleHash(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i += 1) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return 'h_' + (h >>> 0).toString(36);
+  }
+
+  function isPlatformEnabled() {
+    if (!settings.enabled) return false;
+    if (PLATFORM === 'facebook') return Boolean(settings.enableFacebook);
+    return Boolean(settings.enableX);
+  }
+
+  function sendMessageAsync(message) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(message, (response) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message });
+            return;
+          }
+          resolve(response || { ok: false, error: 'Empty response from background.' });
+        });
+      } catch (err) {
+        resolve({ ok: false, error: err?.message || String(err) });
+      }
+    });
+  }
+
+  function incrementStat(deltas) {
+    sendMessageAsync({
+      type: MESSAGE_TYPES.INCREMENT_STAT,
+      payload: deltas
+    });
+  }
+
+  function setCacheEntry(postId, value) {
+    if (scoreCache.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = scoreCache.keys().next().value;
+      if (oldestKey !== undefined) scoreCache.delete(oldestKey);
+    }
+    scoreCache.set(postId, value);
+  }
+
+  function recordRecentPost(postId, author, text, tokens) {
+    if (!text || tokens.length === 0) return;
+    if (recentPosts.some((p) => p.postId === postId)) return;
+    recentPosts.push({ postId, author, text, tokens });
+    if (recentPosts.length > MAX_RECENT_POSTS) {
+      recentPosts.shift();
+    }
+  }
+
+  // =========================================================================
+  // Platform Adapters (X / Twitter & Facebook)
+  // =========================================================================
+
+  const xAdapter = {
+    name: 'X',
+    dismissLabels: NOT_INTERESTED_LABELS,
+    dismissButtonText: 'Not interested',
+    dismissButtonTooltip: 'Click "..." and choose "Not interested in this post"',
+    dismissedStatusText: 'Marked "Not interested"',
+    dismissUnavailableText: 'No "Not interested" option',
+
+    findPostElements(rootNode) {
+      if (!rootNode || rootNode.nodeType !== Node.ELEMENT_NODE) return [];
+      const results = [];
+      if (rootNode.matches('article[data-testid="tweet"]')) {
+        results.push(rootNode);
+      }
+      const nested = rootNode.querySelectorAll('article[data-testid="tweet"]');
+      for (const el of nested) {
+        results.push(el);
+      }
+      return results;
+    },
+
+    findAllVisiblePosts() {
+      return Array.from(document.querySelectorAll('article[data-testid="tweet"]'));
+    },
+
+    findEnclosingPost(node) {
+      if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
+      return node.closest('article[data-testid="tweet"]');
+    },
+
+    findMenuButton(article) {
+      return (
+        article.querySelector('[data-testid="caret"]') ||
+        article.querySelector('button[aria-label="More"]')
+      );
+    },
+
+    findOpenMenuItems() {
+      const items = document.querySelectorAll(
+        '[role="menu"] [role="menuitem"], [data-testid="Dropdown"] [role="menuitem"]'
+      );
+      return Array.from(items).filter((el) => el.offsetParent !== null);
+    },
+
+    extractPostData(article) {
+      let author = '';
+      const userNameEl = article.querySelector('[data-testid="User-Name"]');
+      if (userNameEl) {
+        const handleMatch = (userNameEl.textContent || '').match(/@[A-Za-z0-9_]+/);
+        author = handleMatch ? handleMatch[0] : (userNameEl.textContent || '').trim().slice(0, 50);
+      }
+
+      const tweetTextNodes = Array.from(article.querySelectorAll('[data-testid="tweetText"]'));
+      let text = tweetTextNodes[0]
+        ? (tweetTextNodes[0].innerText || tweetTextNodes[0].textContent || '').trim()
+        : '';
+      const quotedText = tweetTextNodes[1]
+        ? (tweetTextNodes[1].innerText || tweetTextNodes[1].textContent || '').trim()
+        : '';
+
+      if (!text) {
+        const cardEl = article.querySelector('[data-testid="card.wrapper"]');
+        if (cardEl) {
+          text = (cardEl.innerText || cardEl.textContent || '').trim();
+        }
+      }
+      if (!text) {
+        const altTexts = Array.from(article.querySelectorAll('img[alt]'))
+          .map((img) => (img.getAttribute('alt') || '').trim())
+          .filter((alt) => alt && alt.toLowerCase() !== 'image' && alt.length > 3);
+        if (altTexts.length) {
+          text = `[Image alt]: ${altTexts.slice(0, 2).join(' | ')}`;
+        }
+      }
+
+      let statusId = null;
+      const timeEl = article.querySelector('a[href*="/status/"] time');
+      if (timeEl && timeEl.parentElement) {
+        const href = timeEl.parentElement.getAttribute('href') || '';
+        const m = href.match(/\/status\/(\d+)/);
+        if (m) statusId = m[1];
+      }
+      if (!statusId) {
+        const link = article.querySelector('a[href*="/status/"]');
+        if (link) {
+          const m = (link.getAttribute('href') || '').match(/\/status\/(\d+)/);
+          if (m) statusId = m[1];
+        }
+      }
+
+      const postId =
+        statusId
+          ? `x_${statusId}`
+          : simpleHash(`x::${author}::${text.slice(0, 140)}::${quotedText.slice(0, 80)}`);
+
+      const hasMedia = Boolean(
+        article.querySelector(
+          '[data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="card.wrapper"], [data-testid="cardPoll"]'
+        )
+      );
+
+      const getMetric = (testId) => {
+        const el = article.querySelector(`[data-testid="${testId}"]`);
+        if (!el) return '';
+        const t = (el.textContent || '').trim();
+        if (t) return t;
+        const aria = el.getAttribute('aria-label') || '';
+        const m = aria.match(/[\d,.]+[KMB]?/i);
+        return m ? m[0] : '';
+      };
+
+      const metrics = {
+        replies: getMetric('reply'),
+        reposts: getMetric('retweet'),
+        likes: getMetric('like')
+      };
+
+      const focalMatch = window.location.pathname.match(/\/status\/(\d+)/);
+      const isDetailFocalPost = Boolean(focalMatch && statusId && focalMatch[1] === statusId);
+
+      let isPromoted = Boolean(article.querySelector('[data-testid="placementTracking"]'));
+      if (!isPromoted) {
+        for (const span of article.querySelectorAll('span')) {
+          const t = (span.textContent || '').trim();
+          if (t === 'Ad' || t === 'Promoted') {
+            isPromoted = true;
+            break;
+          }
+        }
+      }
+
+      return {
+        platform: 'X',
+        postId,
+        statusId,
+        author,
+        text,
+        quotedText,
+        hasMedia,
+        metrics,
+        isDetailFocalPost,
+        isPromoted
+      };
+    }
+  };
+
+  function isFacebookNestedOrIgnored(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
+    if (el.closest('[role="dialog"]')) return true;
+    const ariaLabel = (el.getAttribute('aria-label') || '').trim();
+    if (/^(comment|reply|write a comment|loading)/i.test(ariaLabel)) return true;
+    // Top-level Facebook feed posts are never nested inside another [role="article"]
+    if (el.parentElement && el.parentElement.closest('[role="article"]')) return true;
+    return false;
+  }
+
+  function isInsideFacebookComment(node, postRoot) {
+    if (!node || !postRoot) return false;
+    let cur = node.parentElement;
+    while (cur && cur !== postRoot) {
+      if (cur.getAttribute('role') === 'article') return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function extractFacebookPermalinkId(href) {
+    if (!href) return null;
+    const patterns = [
+      /\/posts\/([A-Za-z0-9]+)/,
+      /\/permalink\/(\d+)/,
+      /[?&]story_fbid=([A-Za-z0-9]+)/,
+      /\/(?:reel|videos)\/(\d+)/,
+      /\/photo\/?\?[^#]*fbid=(\d+)/,
+      /[?&]fbid=(\d+)/
+    ];
+    for (const re of patterns) {
+      const m = href.match(re);
+      if (m) return m[1];
+    }
+    return null;
+  }
+
+  const facebookAdapter = {
+    name: 'Facebook',
+    dismissLabels: FACEBOOK_DISMISS_LABELS,
+    dismissButtonText: 'Show less / Hide',
+    dismissButtonTooltip: 'Click "..." and choose "Not interested", "Show less", or "Hide post"',
+    dismissedStatusText: 'Dismissed on Facebook',
+    dismissUnavailableText: 'No "Show less / Hide" option',
+
+    findPostElements(rootNode) {
+      if (!rootNode || rootNode.nodeType !== Node.ELEMENT_NODE) return [];
+      const candidates = new Set();
+
+      const addCandidate = (el) => {
+        if (!el || isFacebookNestedOrIgnored(el)) return;
+        candidates.add(el);
+      };
+
+      if (rootNode.matches('[role="article"]')) {
+        addCandidate(rootNode);
+      }
+      for (const el of rootNode.querySelectorAll('[role="article"]')) {
+        addCandidate(el);
+      }
+
+      // Newer Facebook feed layouts sometimes put aria-posinset on the post unit without role="article"
+      const checkPosInSet = (el) => {
+        if (!el || el.closest('[role="dialog"]')) return;
+        if (el.parentElement && el.parentElement.closest('[role="article"], [aria-posinset]')) return;
+        if (el.querySelector('[role="article"]')) return;
+        candidates.add(el);
+      };
+
+      if (rootNode.matches('[aria-posinset]')) {
+        checkPosInSet(rootNode);
+      }
+      for (const el of rootNode.querySelectorAll('[role="feed"] [aria-posinset]')) {
+        checkPosInSet(el);
+      }
+
+      return Array.from(candidates);
+    },
+
+    findAllVisiblePosts() {
+      return this.findPostElements(document.body);
+    },
+
+    findEnclosingPost(node) {
+      if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
+      const article = node.closest('[role="article"]');
+      if (article && !isFacebookNestedOrIgnored(article)) {
+        return article;
+      }
+      const posEl = node.closest('[role="feed"] [aria-posinset]');
+      if (posEl && !posEl.closest('[role="dialog"]') && !posEl.querySelector('[role="article"]')) {
+        return posEl;
+      }
+      return null;
+    },
+
+    findMenuButton(postEl) {
+      const selectors = [
+        '[aria-label="Actions for this post"]',
+        '[role="button"][aria-label*="Actions for this"]',
+        'button[aria-label*="Actions for this"]',
+        '[role="button"][aria-label="More"]',
+        '[role="button"][aria-label="More options"]'
+      ];
+      for (const sel of selectors) {
+        const matches = postEl.querySelectorAll(sel);
+        for (const btn of matches) {
+          if (!isInsideFacebookComment(btn, postEl) && !btn.closest('.nanox-bar')) {
+            return btn;
+          }
+        }
+      }
+      return null;
+    },
+
+    findOpenMenuItems() {
+      const items = document.querySelectorAll(
+        '[role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="menu"] [role="button"]'
+      );
+      return Array.from(items).filter((el) => el.offsetParent !== null);
+    },
+
+    extractPostData(postEl) {
+      // 1. Author name
+      let author = '';
+      const authorSelectors = [
+        '[data-ad-rendering-role="profile_name"] a',
+        '[data-ad-rendering-role="profile_name"]',
+        'h2 a',
+        'h3 a',
+        'h4 a',
+        'strong a',
+        'h2 span',
+        'h3 span'
+      ];
+      for (const sel of authorSelectors) {
+        const el = postEl.querySelector(sel);
+        if (el && !isInsideFacebookComment(el, postEl) && !el.closest('.nanox-bar')) {
+          const name = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (name && name.length >= 2) {
+            author = name.slice(0, 60);
+            break;
+          }
+        }
+      }
+
+      // 2. Post text & quoted/shared attachment text
+      const messageNodes = Array.from(
+        postEl.querySelectorAll(
+          '[data-ad-preview="message"], [data-ad-comet-preview="message"], [data-ad-rendering-role="story_message"]'
+        )
+      ).filter((el) => !isInsideFacebookComment(el, postEl) && !el.closest('.nanox-bar'));
+
+      let text = '';
+      let quotedText = '';
+
+      if (messageNodes.length > 0) {
+        text = (messageNodes[0].innerText || messageNodes[0].textContent || '').trim();
+        if (messageNodes.length > 1) {
+          quotedText = (messageNodes[1].innerText || messageNodes[1].textContent || '').trim();
+        }
+      } else {
+        // Fallback: collect dir="auto" text blocks outside comments, headings, buttons, and our own bar
+        const seen = new Set();
+        const chunks = [];
+        for (const el of postEl.querySelectorAll('div[dir="auto"]')) {
+          if (
+            isInsideFacebookComment(el, postEl) ||
+            el.closest('.nanox-bar, [role="button"], h1, h2, h3, h4, form')
+          ) {
+            continue;
+          }
+          // Skip container divs that wrap other dir="auto" blocks we'll also inspect
+          if (el.querySelector('div[dir="auto"]')) continue;
+          const chunk = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+          if (chunk.length >= 4 && !seen.has(chunk) && chunk !== author) {
+            seen.add(chunk);
+            chunks.push(chunk);
+          }
+        }
+        text = chunks.slice(0, 6).join('\n');
+      }
+
+      if (!quotedText) {
+        const titleEl = postEl.querySelector('[data-ad-rendering-role="title"], blockquote');
+        if (titleEl && !isInsideFacebookComment(titleEl, postEl) && !titleEl.closest('.nanox-bar')) {
+          const qt = (titleEl.innerText || titleEl.textContent || '').replace(/\s+/g, ' ').trim();
+          if (qt && qt !== text) quotedText = qt;
+        }
+      }
+
+      if (!text) {
+        const altTexts = Array.from(postEl.querySelectorAll('img[alt]'))
+          .filter((img) => !isInsideFacebookComment(img, postEl))
+          .map((img) => (img.getAttribute('alt') || '').trim())
+          .filter((alt) => alt.length > 8 && !/^may be an image/i.test(alt));
+        if (altTexts.length) {
+          text = `[Image alt]: ${altTexts.slice(0, 2).join(' | ')}`;
+        }
+      }
+
+      // 3. Stable Post ID
+      let statusId = null;
+      for (const link of postEl.querySelectorAll('a[href]')) {
+        if (isInsideFacebookComment(link, postEl) || link.closest('.nanox-bar')) continue;
+        const id = extractFacebookPermalinkId(link.getAttribute('href') || '');
+        if (id) {
+          statusId = id;
+          break;
+        }
+      }
+
+      const postId = statusId
+        ? `fb_${statusId}`
+        : simpleHash(`fb::${author}::${text.slice(0, 140)}::${quotedText.slice(0, 80)}`);
+
+      // 4. Media & Sponsored indicators
+      const hasMedia = Boolean(
+        postEl.querySelector(
+          'img[src*="scontent"], video, [data-visualcompletion="media-vc-image"]'
+        )
+      );
+
+      let isPromoted = Boolean(
+        postEl.querySelector('[aria-label="Sponsored"], a[href*="/ads/about"]')
+      );
+      if (!isPromoted) {
+        for (const el of postEl.querySelectorAll('a, span')) {
+          if (isInsideFacebookComment(el, postEl) || el.closest('.nanox-bar')) continue;
+          const t = (el.textContent || '').trim();
+          if (t === 'Sponsored') {
+            isPromoted = true;
+            break;
+          }
+        }
+      }
+
+      // 5. Focal detail page check
+      const urlPostId = extractFacebookPermalinkId(window.location.href);
+      const isDetailFocalPost = Boolean(urlPostId && statusId && urlPostId === statusId);
+
+      return {
+        platform: 'Facebook',
+        postId,
+        statusId,
+        author,
+        text,
+        quotedText,
+        hasMedia,
+        metrics: null,
+        isDetailFocalPost,
+        isPromoted
+      };
+    }
+  };
+
+  const adapter = PLATFORM === 'facebook' ? facebookAdapter : xAdapter;
+
+  // =========================================================================
+  // UI Rendering (Shared Across X & Facebook)
+  // =========================================================================
+
+  function showSetupToast(detail) {
+    if (setupToastShown) return;
+    setupToastShown = true;
+
+    const toast = document.createElement('div');
+    toast.className = 'nanox-toast';
+
+    const header = document.createElement('div');
+    header.className = 'nanox-toast-header';
+
+    const title = document.createElement('span');
+    title.textContent = 'Nano Feed Guard';
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'nanox-toast-close';
+    closeBtn.type = 'button';
+    closeBtn.textContent = '×';
+    closeBtn.setAttribute('aria-label', 'Dismiss notice');
+    closeBtn.addEventListener('click', () => toast.remove());
+
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+
+    const body = document.createElement('div');
+    body.textContent = detail;
+
+    toast.appendChild(header);
+    toast.appendChild(body);
+    document.body.appendChild(toast);
+
+    setTimeout(() => {
+      if (toast.isConnected) toast.remove();
+    }, 12000);
+  }
+
+  function getOrCreateBar(postEl, postId) {
+    let bar = postEl.querySelector(':scope > .nanox-bar[data-nanox-owner="true"]');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.className = 'nanox-bar';
+      bar.dataset.nanoxOwner = 'true';
+      bar.addEventListener('click', (e) => {
+        e.stopPropagation();
+      });
+      postEl.appendChild(bar);
+    }
+    bar.dataset.postId = postId;
+    return bar;
+  }
+
+  function removeVisualDecorations(postEl) {
+    postEl.classList.remove(
+      'nanox-card',
+      'nanox-highlight-abusive',
+      'nanox-highlight-ragebait',
+      'nanox-highlight-engagement_farming',
+      'nanox-highlight-repetitiveness',
+      'nanox-severity-high',
+      'nanox-severity-medium',
+      'nanox-dim-repetitive'
+    );
+    const bar = postEl.querySelector(':scope > .nanox-bar[data-nanox-owner="true"]');
+    if (bar) bar.remove();
+  }
+
+  function createPill(label, score, category) {
+    const pill = document.createElement('span');
+    pill.className = 'nanox-pill';
+
+    if (category === 'repetitiveness') {
+      if (score >= 70) pill.classList.add('nanox-pill-rep-high');
+      else if (score >= 45) pill.classList.add('nanox-pill-rep-mid');
+      else pill.classList.add('nanox-pill-low');
+    } else if (category === 'abusive') {
+      if (score >= 70) pill.classList.add('nanox-pill-abu-high');
+      else if (score >= 45) pill.classList.add('nanox-pill-abu-mid');
+      else pill.classList.add('nanox-pill-low');
+    } else {
+      if (score >= 70) pill.classList.add('nanox-pill-high');
+      else if (score >= 45) pill.classList.add('nanox-pill-mid');
+      else pill.classList.add('nanox-pill-low');
+    }
+
+    pill.textContent = `${label} ${score}`;
+    return pill;
+  }
+
+  function renderLoadingState(postEl, postId) {
+    if (!isPlatformEnabled() || !settings.showBadges) return;
+    postEl.classList.add('nanox-card');
+    const bar = getOrCreateBar(postEl, postId);
+    bar.dataset.state = 'loading';
+    bar.textContent = '';
+
+    const brand = document.createElement('span');
+    brand.className = 'nanox-brand';
+    const dot = document.createElement('span');
+    dot.className = 'nanox-dot';
+    brand.appendChild(dot);
+    brand.appendChild(document.createTextNode('Nano'));
+
+    const text = document.createElement('span');
+    text.className = 'nanox-reason';
+    text.textContent = 'Scoring post on-device…';
+
+    bar.appendChild(brand);
+    bar.appendChild(text);
+  }
+
+  function renderErrorState(postEl, postId, errorMessage) {
+    if (!isPlatformEnabled() || !settings.showBadges) return;
+    const bar = getOrCreateBar(postEl, postId);
+    bar.dataset.state = 'error';
+    bar.textContent = '';
+
+    const brand = document.createElement('span');
+    brand.className = 'nanox-brand';
+    brand.textContent = 'Nano';
+
+    const tag = document.createElement('span');
+    tag.className = 'nanox-status-tag nanox-status-error';
+    tag.textContent = errorMessage;
+    tag.title = errorMessage;
+
+    bar.appendChild(brand);
+    bar.appendChild(tag);
+  }
+
+  function renderRatedState(postEl, postData, cached, extraState = {}) {
+    if (!postEl.isConnected) return;
+
+    const { postId } = postData;
+    const { scores } = cached;
+    const decision = evaluateDecision(scores, settings);
+
+    postEl.classList.add('nanox-card');
+    postEl.classList.remove(
+      'nanox-highlight-abusive',
+      'nanox-highlight-ragebait',
+      'nanox-highlight-engagement_farming',
+      'nanox-highlight-repetitiveness',
+      'nanox-severity-high',
+      'nanox-severity-medium',
+      'nanox-dim-repetitive'
+    );
+
+    if (decision.shouldHighlight) {
+      postEl.classList.add(`nanox-highlight-${decision.primaryCategory}`);
+      if (decision.severity === 'high') {
+        postEl.classList.add('nanox-severity-high');
+      } else if (decision.severity === 'medium') {
+        postEl.classList.add('nanox-severity-medium');
+      }
+    }
+
+    if (decision.shouldDimRepetitive) {
+      postEl.classList.add('nanox-dim-repetitive');
+    }
+
+    if (!settings.showBadges) {
+      const existingBar = postEl.querySelector(':scope > .nanox-bar[data-nanox-owner="true"]');
+      if (existingBar) existingBar.remove();
+      return;
+    }
+
+    const bar = getOrCreateBar(postEl, postId);
+    bar.dataset.state = 'rated';
+    bar.textContent = '';
+
+    const brand = document.createElement('span');
+    brand.className = 'nanox-brand';
+    const dot = document.createElement('span');
+    dot.className = 'nanox-dot';
+    brand.appendChild(dot);
+    const engineLabel = cached.model === 'decision-model' ? 'Decision' : 'Nano';
+    brand.appendChild(document.createTextNode(engineLabel));
+    brand.title =
+      cached.model === 'decision-model'
+        ? 'Scored locally via Chrome DecisionModel (Decisions API)'
+        : 'Scored locally via Chrome Gemini Nano (Prompt API)';
+
+    const pills = document.createElement('span');
+    pills.className = 'nanox-pills';
+    const efPill = createPill('EF', scores.engagement_farming, 'engagement_farming');
+    efPill.title = `Engagement Farming: ${scores.engagement_farming}/100`;
+    const rbPill = createPill('RB', scores.ragebait, 'ragebait');
+    rbPill.title = `Ragebait: ${scores.ragebait}/100`;
+    const repPill = createPill('REP', scores.repetitiveness, 'repetitiveness');
+    repPill.title = `Repetitiveness: ${scores.repetitiveness}/100`;
+    const abuScore = scores.abusive ?? 0;
+    const abuPill = createPill('ABU', abuScore, 'abusive');
+    abuPill.title = `Abusive: ${abuScore}/100`;
+
+    pills.appendChild(efPill);
+    pills.appendChild(rbPill);
+    pills.appendChild(repPill);
+    pills.appendChild(abuPill);
+
+    const reason = document.createElement('span');
+    reason.className = 'nanox-reason';
+    reason.textContent = scores.reason;
+    reason.title = `${scores.reason} (EF ${scores.engagement_farming}, RB ${scores.ragebait}, REP ${scores.repetitiveness}, ABU ${abuScore})`;
+
+    const actions = document.createElement('span');
+    actions.className = 'nanox-actions';
+
+    if (dismissedPostIds.has(postId)) {
+      const status = document.createElement('span');
+      status.className = 'nanox-status-tag nanox-status-dismissed';
+      status.textContent = adapter.dismissedStatusText;
+      actions.appendChild(status);
+    } else if (extraState.dismissing) {
+      const status = document.createElement('span');
+      status.className = 'nanox-status-tag nanox-status-dismissing';
+      status.textContent = extraState.countdownText || 'Auto-dismissing…';
+      actions.appendChild(status);
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'nanox-btn nanox-btn-cancel';
+      cancelBtn.textContent = 'Cancel';
+      cancelBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        cancelAutoDismiss(postId, postEl, postData, cached);
+      });
+      actions.appendChild(cancelBtn);
+    } else if (dismissUnavailablePostIds.has(postId)) {
+      const status = document.createElement('span');
+      status.className = 'nanox-status-tag';
+      status.textContent = adapter.dismissUnavailableText;
+      actions.appendChild(status);
+    } else {
+      const dismissBtn = document.createElement('button');
+      dismissBtn.type = 'button';
+      dismissBtn.className = 'nanox-btn';
+      dismissBtn.textContent = adapter.dismissButtonText;
+      dismissBtn.title = adapter.dismissButtonTooltip;
+      dismissBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        queueDismissClick(postEl, postData, cached, { isAuto: false });
+      });
+      actions.appendChild(dismissBtn);
+    }
+
+    bar.appendChild(brand);
+    bar.appendChild(pills);
+    bar.appendChild(reason);
+    bar.appendChild(actions);
+  }
+
+  function cancelAutoDismiss(postId, postEl, postData, cached) {
+    cancelledPostIds.add(postId);
+    const timer = pendingAutoDismissTimers.get(postId);
+    if (timer) {
+      clearTimeout(timer);
+      pendingAutoDismissTimers.delete(postId);
+    }
+    if (postEl && cached) {
+      renderRatedState(postEl, postData, cached, { dismissing: false });
+    }
+  }
+
+  // =========================================================================
+  // Serialized "..." -> Dismiss Menu Automation
+  // =========================================================================
+
+  async function waitForMenuItems(timeoutMs) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const items = adapter.findOpenMenuItems();
+      if (items.length > 0) return items;
+      await sleep(50);
+    }
+    return [];
+  }
+
+  async function closeOpenMenu(menuBtn) {
+    const escapeEvent = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      code: 'Escape',
+      keyCode: 27,
+      which: 27,
+      bubbles: true,
+      cancelable: true
+    });
+    (document.activeElement || document.body).dispatchEvent(escapeEvent);
+    document.dispatchEvent(escapeEvent);
+    await sleep(90);
+
+    if (adapter.findOpenMenuItems().length > 0) {
+      if (PLATFORM === 'facebook' && menuBtn && menuBtn.isConnected) {
+        menuBtn.click();
+      } else {
+        const backdrop = document.querySelector('#layers [role="presentation"]');
+        if (backdrop) {
+          backdrop.click();
+        } else {
+          document.body.click();
+        }
+      }
+      await sleep(90);
+    }
+  }
+
+  function isUserMenuOrModalOpen() {
+    if (adapter.findOpenMenuItems().length > 0) return true;
+    return Boolean(document.querySelector('[role="menu"], [data-testid="Dropdown"], [role="dialog"]'));
+  }
+
+  async function executeDismissClick(postEl, postData, cached, { isAuto }) {
+    const { postId } = postData;
+
+    if (dismissedPostIds.has(postId) || dismissUnavailablePostIds.has(postId)) {
+      return;
+    }
+    if (isAuto && cancelledPostIds.has(postId)) {
+      return;
+    }
+    if (!postEl.isConnected) {
+      return;
+    }
+
+    let waitAttempts = 0;
+    while (isUserMenuOrModalOpen() && waitAttempts < 12) {
+      await sleep(250);
+      waitAttempts += 1;
+    }
+    if (isUserMenuOrModalOpen() || !postEl.isConnected) {
+      return;
+    }
+
+    const menuBtn = adapter.findMenuButton(postEl);
+    if (!menuBtn) {
+      dismissUnavailablePostIds.add(postId);
+      renderRatedState(postEl, postData, cached);
+      return;
+    }
+
+    menuBtn.click();
+
+    const menuItems = await waitForMenuItems(MENU_WAIT_TIMEOUT_MS);
+    let bestItem = null;
+    let bestPriority = Infinity;
+
+    for (const item of menuItems) {
+      const labelText = item.innerText || item.textContent || '';
+      const priority = getDismissLabelPriority(labelText, adapter.dismissLabels);
+      if (priority >= 0 && priority < bestPriority) {
+        bestPriority = priority;
+        bestItem = item;
+      }
+    }
+
+    if (bestItem) {
+      bestItem.click();
+      dismissedPostIds.add(postId);
+      incrementStat(isAuto ? { autoDismissed: 1 } : { manualDismissed: 1 });
+      if (postEl.isConnected) {
+        renderRatedState(postEl, postData, cached);
+      }
+    } else {
+      await closeOpenMenu(menuBtn);
+      dismissUnavailablePostIds.add(postId);
+      if (postEl.isConnected) {
+        renderRatedState(postEl, postData, cached);
+      }
+    }
+
+    await sleep(DISMISS_COOLDOWN_MS);
+  }
+
+  function queueDismissClick(postEl, postData, cached, { isAuto }) {
+    const { postId } = postData;
+    if (dismissedPostIds.has(postId) || dismissUnavailablePostIds.has(postId)) return;
+    if (isAuto && cancelledPostIds.has(postId)) return;
+
+    const run = dismissQueue.then(
+      () => executeDismissClick(postEl, postData, cached, { isAuto }),
+      () => executeDismissClick(postEl, postData, cached, { isAuto })
+    );
+    dismissQueue = run.catch(() => {});
+  }
+
+  function maybeScheduleAutoDismiss(postEl, postData, cached) {
+    const { postId } = postData;
+    if (
+      dismissedPostIds.has(postId) ||
+      cancelledPostIds.has(postId) ||
+      dismissUnavailablePostIds.has(postId)
+    ) {
+      return;
+    }
+    if (pendingAutoDismissTimers.has(postId)) {
+      return;
+    }
+    if (settings.skipDetailFocalPost && postData.isDetailFocalPost) {
+      return;
+    }
+    if (settings.skipPromotedPosts && postData.isPromoted) {
+      return;
+    }
+
+    const decision = evaluateDecision(cached.scores, settings);
+    if (!decision.shouldAutoDismiss) {
+      return;
+    }
+
+    const delayMs = Math.max(0, Number(settings.autoDismissDelayMs || 0));
+    if (delayMs === 0) {
+      renderRatedState(postEl, postData, cached, {
+        dismissing: true,
+        countdownText: 'Auto-dismissing…'
+      });
+      queueDismissClick(postEl, postData, cached, { isAuto: true });
+      return;
+    }
+
+    const seconds = (delayMs / 1000).toFixed(1).replace(/\.0$/, '');
+    renderRatedState(postEl, postData, cached, {
+      dismissing: true,
+      countdownText: `Auto-dismiss in ${seconds}s…`
+    });
+
+    const timer = setTimeout(() => {
+      pendingAutoDismissTimers.delete(postId);
+      if (!cancelledPostIds.has(postId) && postEl.isConnected) {
+        renderRatedState(postEl, postData, cached, {
+          dismissing: true,
+          countdownText: 'Dismissing post…'
+        });
+        queueDismissClick(postEl, postData, cached, { isAuto: true });
+      }
+    }, delayMs);
+
+    pendingAutoDismissTimers.set(postId, timer);
+  }
+
+  // =========================================================================
+  // Post Processing & Feed Observers
+  // =========================================================================
+
+  async function processPostElement(postEl) {
+    if (!isPlatformEnabled() || !postEl.isConnected) return;
+
+    const postData = adapter.extractPostData(postEl);
+    const { postId } = postData;
+
+    // Skip empty loading skeletons (do not mark hydrated so later DOM population will re-trigger)
+    if (!postData.text && !postData.quotedText && !postData.hasMedia) {
+      return;
+    }
+    if (settings.skipPromotedPosts && postData.isPromoted) {
+      return;
+    }
+
+    hydratedElements.add(postEl);
+    elementPostMap.set(postEl, postData);
+
+    const cached = scoreCache.get(postId);
+    if (cached) {
+      renderRatedState(postEl, postData, cached);
+      maybeScheduleAutoDismiss(postEl, postData, cached);
+      return;
+    }
+
+    if (aiReadyState === 'downloadable' || aiReadyState === 'unavailable') {
+      return;
+    }
+
+    renderLoadingState(postEl, postId);
+
+    let requestPromise = inFlightRequests.get(postId);
+    if (!requestPromise) {
+      const combinedText = [postData.text, postData.quotedText].filter(Boolean).join(' ');
+      const { similarity, matchedPost, tokens } = findMostSimilarRecentPost(
+        combinedText,
+        postId,
+        recentPosts
+      );
+
+      recordRecentPost(postId, postData.author, combinedText, tokens);
+
+      const payload = {
+        platform: postData.platform,
+        postId,
+        author: postData.author,
+        text: postData.text,
+        quotedText: postData.quotedText,
+        hasMedia: postData.hasMedia,
+        metrics: postData.metrics,
+        feedSimilarity: similarity,
+        similarPostSnippet: matchedPost ? matchedPost.text : '',
+        modelBackend: settings.modelBackend || 'auto'
+      };
+
+      requestPromise = sendMessageAsync({
+        type: MESSAGE_TYPES.ANALYZE_POST,
+        payload
+      }).then((res) => ({ res, similarity }));
+
+      inFlightRequests.set(postId, requestPromise);
+    }
+
+    try {
+      const { res, similarity } = await requestPromise;
+      inFlightRequests.delete(postId);
+
+      if (!res || !res.ok || !res.scores) {
+        const errMsg = res?.error || 'On-device AI could not rate this post.';
+        if (/download|initialize|unavailable|not exposed/i.test(errMsg)) {
+          aiReadyState = /download|initialize/i.test(errMsg) ? 'downloadable' : 'unavailable';
+          showSetupToast(errMsg);
+        }
+        if (postEl.isConnected) {
+          renderErrorState(postEl, postId, errMsg);
+        }
+        return;
+      }
+
+      aiReadyState = 'available';
+      const entry = {
+        scores: res.scores,
+        model: res.model || 'gemini-nano',
+        feedSimilarity: similarity,
+        timestamp: Date.now()
+      };
+      setCacheEntry(postId, entry);
+
+      const decision = evaluateDecision(entry.scores, settings);
+      incrementStat({
+        analyzed: 1,
+        highlighted: decision.shouldHighlight ? 1 : 0
+      });
+
+      if (postEl.isConnected) {
+        renderRatedState(postEl, postData, entry);
+        maybeScheduleAutoDismiss(postEl, postData, entry);
+      }
+    } catch (err) {
+      inFlightRequests.delete(postId);
+      if (postEl.isConnected) {
+        renderErrorState(postEl, postId, err?.message || 'Scoring error');
+      }
+    }
+  }
+
+  const intersectionObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const postEl = entry.target;
+        intersectionObserver.unobserve(postEl);
+        processPostElement(postEl);
+      }
+    },
+    {
+      root: null,
+      rootMargin: '350px 0px 550px 0px',
+      threshold: 0.01
+    }
+  );
+
+  function observePostsIn(rootNode) {
+    if (!isPlatformEnabled()) return;
+    const posts = adapter.findPostElements(rootNode);
+    for (const postEl of posts) {
+      if (observedElements.has(postEl)) continue;
+      observedElements.add(postEl);
+      intersectionObserver.observe(postEl);
+    }
+  }
+
+  function refreshAllVisiblePosts() {
+    const posts = adapter.findAllVisiblePosts();
+    for (const postEl of posts) {
+      if (!isPlatformEnabled()) {
+        removeVisualDecorations(postEl);
+        continue;
+      }
+      const postData = elementPostMap.get(postEl) || adapter.extractPostData(postEl);
+      const cached = scoreCache.get(postData.postId);
+      if (cached) {
+        renderRatedState(postEl, postData, cached);
+        maybeScheduleAutoDismiss(postEl, postData, cached);
+      } else {
+        processPostElement(postEl);
+      }
+    }
+  }
+
+  const mutationObserver = new MutationObserver((mutations) => {
+    if (!isPlatformEnabled()) return;
+    for (const mutation of mutations) {
+      for (const node of mutation.addedNodes) {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          observePostsIn(node);
+        }
+      }
+      // Facebook often inserts an empty article shell first and hydrates message content moments later
+      if (PLATFORM === 'facebook' && mutation.target && mutation.target.nodeType === Node.ELEMENT_NODE) {
+        const enclosing = adapter.findEnclosingPost(mutation.target);
+        if (enclosing && !hydratedElements.has(enclosing)) {
+          intersectionObserver.observe(enclosing);
+        }
+      }
+    }
+  });
+
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== 'local' || !changes.settings) return;
+    const prevBackend = settings.modelBackend;
+    settings = { ...DEFAULT_SETTINGS, ...(changes.settings.newValue || {}) };
+
+    if (prevBackend !== settings.modelBackend) {
+      aiReadyState = 'unknown';
+      setupToastShown = false;
+    }
+
+    if (!isPlatformEnabled() || !settings.autoDismissEnabled) {
+      for (const timer of pendingAutoDismissTimers.values()) {
+        clearTimeout(timer);
+      }
+      pendingAutoDismissTimers.clear();
+    }
+
+    refreshAllVisiblePosts();
+  });
+
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type === MESSAGE_TYPES.CLEAR_CACHE) {
+      scoreCache.clear();
+      recentPosts.length = 0;
+      dismissedPostIds.clear();
+      cancelledPostIds.clear();
+      dismissUnavailablePostIds.clear();
+      aiReadyState = 'unknown';
+      setupToastShown = false;
+      refreshAllVisiblePosts();
+      sendResponse({ ok: true });
+      return false;
+    }
+    return false;
+  });
+
+  async function init() {
+    const settingsResp = await sendMessageAsync({ type: MESSAGE_TYPES.GET_SETTINGS });
+    if (settingsResp?.ok && settingsResp.settings) {
+      settings = { ...DEFAULT_SETTINGS, ...settingsResp.settings };
+    }
+
+    const statusResp = await sendMessageAsync({
+      type: MESSAGE_TYPES.CHECK_AI_STATUS,
+      payload: { modelBackend: settings.modelBackend || 'auto' }
+    });
+    if (statusResp?.status?.availability) {
+      aiReadyState = statusResp.status.availability;
+      if (isPlatformEnabled() && (aiReadyState === 'downloadable' || aiReadyState === 'unavailable')) {
+        showSetupToast(statusResp.status.detail);
+      }
+    }
+
+    if (document.body) {
+      observePostsIn(document.body);
+      mutationObserver.observe(document.body, {
+        childList: true,
+        subtree: true
+      });
+    }
+  }
+
+  init();
+})();

@@ -1,0 +1,436 @@
+(function (root) {
+  'use strict';
+
+  const STOP_WORDS = new Set([
+    'a', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'but', 'by', 'can',
+    'do', 'for', 'from', 'had', 'has', 'have', 'he', 'her', 'his', 'how',
+    'i', 'if', 'in', 'into', 'is', 'it', 'its', 'just', 'me', 'my', 'no',
+    'not', 'of', 'on', 'or', 'our', 'out', 'she', 'so', 'that', 'the',
+    'their', 'them', 'then', 'there', 'they', 'this', 'to', 'up', 'us',
+    'was', 'we', 'were', 'what', 'when', 'who', 'why', 'will', 'with',
+    'you', 'your', 'rt', 'amp'
+  ]);
+
+  function clampScore(value) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return 0;
+    return Math.max(0, Math.min(100, Math.round(num)));
+  }
+
+  function tokenize(text) {
+    if (!text || typeof text !== 'string') return [];
+    return text
+      .toLowerCase()
+      .replace(/https?:\/\/\S+/g, ' ')
+      .replace(/[@#][\w_]+/g, (m) => m.slice(1))
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .split(/\s+/)
+      .filter((tok) => tok.length >= 3 && !STOP_WORDS.has(tok));
+  }
+
+  function computeTokenSimilarity(tokensA, tokensB) {
+    if (!tokensA.length || !tokensB.length) return 0;
+    const setA = new Set(tokensA);
+    const setB = new Set(tokensB);
+    let intersection = 0;
+    for (const token of setA) {
+      if (setB.has(token)) intersection += 1;
+    }
+    const union = setA.size + setB.size - intersection;
+    if (union === 0) return 0;
+    return Math.round((intersection / union) * 100);
+  }
+
+  /**
+   * Finds the most similar recently seen post in the current feed window.
+   * @param {string} text
+   * @param {string} postId
+   * @param {Array<{postId: string, author: string, text: string, tokens: string[]}>} recentPosts
+   * @returns {{similarity: number, matchedPost: object|null, tokens: string[]}}
+   */
+  function findMostSimilarRecentPost(text, postId, recentPosts) {
+    const tokens = tokenize(text);
+    if (!tokens.length || !Array.isArray(recentPosts) || recentPosts.length === 0) {
+      return { similarity: 0, matchedPost: null, tokens };
+    }
+
+    let bestScore = 0;
+    let bestMatch = null;
+
+    for (const item of recentPosts) {
+      if (!item || item.postId === postId) continue;
+      const sim = computeTokenSimilarity(tokens, item.tokens || []);
+      if (sim > bestScore) {
+        bestScore = sim;
+        bestMatch = item;
+      }
+    }
+
+    return { similarity: bestScore, matchedPost: bestMatch, tokens };
+  }
+
+  function truncate(text, maxLen) {
+    if (!text) return '';
+    const cleaned = String(text).replace(/\s+/g, ' ').trim();
+    if (cleaned.length <= maxLen) return cleaned;
+    return cleaned.slice(0, maxLen - 1) + '…';
+  }
+
+  /**
+   * Builds a compact prompt payload for DecisionModel / Gemini Nano.
+   */
+  function buildPostPrompt(postPayload) {
+    const lines = [];
+    if (postPayload.platform) {
+      lines.push(`Platform: ${truncate(postPayload.platform, 30)}`);
+    }
+    if (postPayload.author) {
+      lines.push(`Author: ${truncate(postPayload.author, 80)}`);
+    }
+    lines.push(`Post: "${truncate(postPayload.text || '[No text, media only]', 700)}"`);
+
+    if (postPayload.quotedText) {
+      lines.push(`Quoted post: "${truncate(postPayload.quotedText, 250)}"`);
+    }
+
+    if (postPayload.metrics) {
+      const m = postPayload.metrics;
+      const parts = [];
+      if (m.replies) parts.push(`replies=${m.replies}`);
+      if (m.reposts) parts.push(`reposts=${m.reposts}`);
+      if (m.likes) parts.push(`likes=${m.likes}`);
+      if (parts.length) {
+        lines.push(`Metrics: ${parts.join(', ')}`);
+      }
+    }
+
+    if (postPayload.hasMedia) {
+      lines.push('Attachments: includes image/video/poll/card');
+    }
+
+    const similarity = clampScore(postPayload.feedSimilarity || 0);
+    if (similarity >= 25 && postPayload.similarPostSnippet) {
+      lines.push(
+        `Feed similarity: ${similarity}% similar to earlier feed post: "${truncate(postPayload.similarPostSnippet, 180)}"`
+      );
+    } else {
+      lines.push(`Feed similarity: ${similarity}%`);
+    }
+
+    return lines.join('\n');
+  }
+
+  /**
+   * Parses Gemini Nano's response (strict JSON or JSON embedded in markdown/prose)
+   * and normalizes scores.
+   */
+  function parseModelResponse(rawText, feedSimilarity = 0) {
+    if (typeof rawText !== 'string' || !rawText.trim()) {
+      throw new Error('Empty response from Gemini Nano.');
+    }
+
+    let cleaned = rawText.trim();
+    // Strip markdown code fences if present
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+
+    let parsed = null;
+    try {
+      parsed = JSON.parse(cleaned);
+    } catch (_) {
+      const match = cleaned.match(/\{[\s\S]*\}/);
+      if (!match) {
+        throw new Error(`Could not locate JSON object in Nano output: ${cleaned.slice(0, 140)}`);
+      }
+      parsed = JSON.parse(match[0]);
+    }
+
+    if (!parsed || typeof parsed !== 'object') {
+      throw new Error('Nano output did not parse into an object.');
+    }
+
+    const ef = clampScore(parsed.engagement_farming ?? parsed.engagementFarming ?? 0);
+    const rb = clampScore(parsed.ragebait ?? parsed.rage_bait ?? 0);
+    let rep = clampScore(parsed.repetitiveness ?? parsed.repetitive ?? 0);
+    const abu = clampScore(parsed.abusive ?? parsed.abuse ?? 0);
+
+    // Ensure strong lexical duplication in the current feed is reflected in repetitiveness
+    const sim = clampScore(feedSimilarity);
+    if (sim >= 60 && rep < sim) {
+      rep = Math.min(100, Math.round(rep * 0.35 + sim * 0.65));
+    }
+
+    const reason = truncate(
+      typeof parsed.reason === 'string' && parsed.reason.trim()
+        ? parsed.reason
+        : 'Rated by Gemini Nano.',
+      160
+    );
+
+    return {
+      engagement_farming: ef,
+      ragebait: rb,
+      repetitiveness: rep,
+      abusive: abu,
+      reason
+    };
+  }
+
+  const DECISION_LABEL_WEIGHTS = Object.freeze({
+    none: 0,
+    low: 25,
+    moderate: 50,
+    high: 75,
+    extreme: 100
+  });
+
+  function scoreFromDecisionEntry(entry) {
+    if (!entry || typeof entry !== 'object') {
+      return { score: 0, label: 'none', confidence: null };
+    }
+
+    const confidence =
+      typeof entry.confidence === 'number' && Number.isFinite(entry.confidence)
+        ? Math.max(0, Math.min(1, entry.confidence))
+        : null;
+
+    const rawLabel = typeof entry.label === 'string' ? entry.label.trim().toLowerCase() : '';
+
+    // 1. Best signal: calibrated expected value over option probabilities
+    if (entry.probabilities && typeof entry.probabilities === 'object') {
+      let weightedSum = 0;
+      let totalProb = 0;
+      for (const [labelKey, probVal] of Object.entries(entry.probabilities)) {
+        const key = labelKey.trim().toLowerCase();
+        const prob = Number(probVal);
+        if (key in DECISION_LABEL_WEIGHTS && Number.isFinite(prob) && prob >= 0) {
+          weightedSum += DECISION_LABEL_WEIGHTS[key] * prob;
+          totalProb += prob;
+        }
+      }
+      if (totalProb > 0) {
+        const expected = clampScore(weightedSum / totalProb);
+        return {
+          score: expected,
+          label: rawLabel || scoreToBucketLabel(expected),
+          confidence
+        };
+      }
+    }
+
+    // 2. Scalar score returned by DecisionModelDecision.score
+    if (typeof entry.score === 'number' && Number.isFinite(entry.score)) {
+      let scaled;
+      if (entry.score >= 0 && entry.score <= 1) {
+        scaled = clampScore(entry.score * 100);
+      } else {
+        scaled = clampScore(entry.score);
+      }
+      return {
+        score: scaled,
+        label: rawLabel || scoreToBucketLabel(scaled),
+        confidence
+      };
+    }
+
+    // 3. Fallback to winning label mapping
+    if (rawLabel in DECISION_LABEL_WEIGHTS) {
+      const score = DECISION_LABEL_WEIGHTS[rawLabel];
+      return { score, label: rawLabel, confidence };
+    }
+
+    return { score: 0, label: 'none', confidence };
+  }
+
+  function scoreToBucketLabel(score) {
+    if (score >= 88) return 'extreme';
+    if (score >= 63) return 'high';
+    if (score >= 38) return 'moderate';
+    if (score >= 13) return 'low';
+    return 'none';
+  }
+
+  /**
+   * Normalizes a Chromium DecisionModelResult (record<questionId, DecisionModelDecision>)
+   * into the extension's unified score object.
+   */
+  function parseDecisionModelResult(result, feedSimilarity = 0) {
+    if (!result || typeof result !== 'object') {
+      throw new Error('Empty result from DecisionModel.');
+    }
+
+    const efInfo = scoreFromDecisionEntry(result.engagement_farming);
+    const rbInfo = scoreFromDecisionEntry(result.ragebait);
+    const repInfo = scoreFromDecisionEntry(result.repetitiveness);
+    const abuInfo = scoreFromDecisionEntry(result.abusive);
+
+    let repScore = repInfo.score;
+    const sim = clampScore(feedSimilarity);
+    if (sim >= 60 && repScore < sim) {
+      repScore = Math.min(100, Math.round(repScore * 0.35 + sim * 0.65));
+    }
+
+    const flagged = [
+      { name: 'abusive', score: abuInfo.score, label: abuInfo.label, confidence: abuInfo.confidence },
+      { name: 'ragebait', score: rbInfo.score, label: rbInfo.label, confidence: rbInfo.confidence },
+      { name: 'engagement farming', score: efInfo.score, label: efInfo.label, confidence: efInfo.confidence },
+      { name: 'repetitiveness', score: repScore, label: scoreToBucketLabel(repScore), confidence: repInfo.confidence }
+    ]
+      .filter((item) => item.score >= 38)
+      .sort((a, b) => b.score - a.score);
+
+    let reason;
+    if (flagged.length > 0) {
+      const parts = flagged.slice(0, 2).map((item) => {
+        const confText =
+          item.confidence !== null ? ` (${Math.round(item.confidence * 100)}% conf)` : '';
+        return `${item.label} ${item.name}${confText}`;
+      });
+      reason = `DecisionModel: ${parts.join(', ')}`;
+    } else {
+      const confs = [
+        efInfo.confidence,
+        rbInfo.confidence,
+        repInfo.confidence,
+        abuInfo.confidence
+      ].filter((c) => c !== null);
+      const avgConf = confs.length
+        ? Math.round((confs.reduce((a, b) => a + b, 0) / confs.length) * 100)
+        : null;
+      reason =
+        avgConf !== null
+          ? `DecisionModel: organic post (${avgConf}% avg conf)`
+          : 'DecisionModel: organic post';
+    }
+
+    return {
+      engagement_farming: efInfo.score,
+      ragebait: rbInfo.score,
+      repetitiveness: repScore,
+      abusive: abuInfo.score,
+      reason: truncate(reason, 160)
+    };
+  }
+
+  /**
+   * Evaluates highlight category, severity, and auto-dismiss eligibility.
+   */
+  function evaluateDecision(scores, settings) {
+    const ef = clampScore(scores.engagement_farming);
+    const rb = clampScore(scores.ragebait);
+    const rep = clampScore(scores.repetitiveness);
+    const abu = clampScore(scores.abusive);
+
+    const highlightThreshold = clampScore(settings.highlightThreshold ?? 45);
+    const repHighlightThreshold = clampScore(
+      settings.repetitivenessHighlightThreshold ?? highlightThreshold
+    );
+    const efDismissThreshold = clampScore(settings.engagementFarmingThreshold ?? 75);
+    const rbDismissThreshold = clampScore(settings.ragebaitThreshold ?? 75);
+    const abuDismissThreshold = clampScore(settings.abusiveThreshold ?? 75);
+
+    const triggersEfDismiss = ef >= efDismissThreshold;
+    const triggersRbDismiss = rb >= rbDismissThreshold;
+    const triggersAbuDismiss = abu >= abuDismissThreshold;
+    const shouldAutoDismiss = Boolean(
+      settings.autoDismissEnabled &&
+        (triggersEfDismiss || triggersRbDismiss || triggersAbuDismiss)
+    );
+
+    const triggeredReasons = [];
+    if (triggersAbuDismiss) triggeredReasons.push(`abusive (${abu} >= ${abuDismissThreshold})`);
+    if (triggersRbDismiss) triggeredReasons.push(`ragebait (${rb} >= ${rbDismissThreshold})`);
+    if (triggersEfDismiss) {
+      triggeredReasons.push(`engagement farming (${ef} >= ${efDismissThreshold})`);
+    }
+
+    // Determine dominant highlight category
+    const candidates = [
+      { category: 'abusive', score: abu, threshold: highlightThreshold, priority: 4 },
+      { category: 'ragebait', score: rb, threshold: highlightThreshold, priority: 3 },
+      { category: 'engagement_farming', score: ef, threshold: highlightThreshold, priority: 2 },
+      { category: 'repetitiveness', score: rep, threshold: repHighlightThreshold, priority: 1 }
+    ].filter((c) => c.score >= c.threshold);
+
+    candidates.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return b.priority - a.priority;
+    });
+
+    const primaryCategory = candidates.length > 0 ? candidates[0].category : 'clean';
+    const maxScore = Math.max(ef, rb, rep, abu);
+
+    let severity = 'low';
+    if (maxScore >= 75) {
+      severity = 'high';
+    } else if (primaryCategory !== 'clean') {
+      severity = 'medium';
+    }
+
+    return {
+      primaryCategory,
+      severity,
+      shouldHighlight: Boolean(settings.highlightPosts && primaryCategory !== 'clean'),
+      shouldDimRepetitive: Boolean(
+        settings.dimRepetitivePosts && rep >= repHighlightThreshold && primaryCategory === 'repetitiveness'
+      ),
+      shouldAutoDismiss,
+      triggersEfDismiss,
+      triggersRbDismiss,
+      triggersAbuDismiss,
+      autoDismissReason: triggeredReasons.join(' & ')
+    };
+  }
+
+  /**
+   * Matches menu item text against known dismiss / "Not interested" labels.
+   */
+  function isNotInterestedMenuLabel(text, labels) {
+    return getDismissLabelPriority(text, labels) >= 0;
+  }
+
+  /**
+   * Returns priority index (lower = higher priority) for a menu item label, or -1 if unmatched.
+   */
+  function getDismissLabelPriority(text, labels) {
+    if (!text || typeof text !== 'string') return -1;
+    const normalized = text.replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!normalized) return -1;
+    const list = Array.isArray(labels)
+      ? labels
+      : [
+          'not interested in this post',
+          'not interested in that post',
+          'not interested in this tweet',
+          "this post wasn't helpful",
+          'show less often',
+          'not interested'
+        ];
+    for (let i = 0; i < list.length; i += 1) {
+      if (normalized.includes(list[i])) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  const exported = {
+    clampScore,
+    tokenize,
+    computeTokenSimilarity,
+    findMostSimilarRecentPost,
+    truncate,
+    buildPostPrompt,
+    parseModelResponse,
+    parseDecisionModelResult,
+    evaluateDecision,
+    isNotInterestedMenuLabel,
+    getDismissLabelPriority
+  };
+
+  root.NanoX = root.NanoX || {};
+  root.NanoX.scoring = exported;
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exported;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : self);
