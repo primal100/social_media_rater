@@ -413,7 +413,222 @@
     return -1;
   }
 
+  const MIN_CHROME_PROMPT_API = 138;
+  const MIN_CHROME_DECISION_MODEL = 157;
+
+  /**
+   * Detects Chrome/Chromium major version from navigator-like object.
+   */
+  function detectChromeInfo(nav) {
+    const n = nav || (typeof navigator !== 'undefined' ? navigator : null);
+    if (!n) {
+      return { chromeMajor: null, isEdge: false, isOpera: false };
+    }
+
+    const ua = String(n.userAgent || '');
+    const isEdge = /\bEdg\//.test(ua);
+    const isOpera = /\bOPR\//.test(ua);
+
+    let chromeMajor = null;
+    if (n.userAgentData && Array.isArray(n.userAgentData.brands)) {
+      const chromeBrand = n.userAgentData.brands.find((b) =>
+        /^(Google Chrome|Chromium)$/i.test(String(b?.brand || ''))
+      );
+      if (chromeBrand && chromeBrand.version) {
+        const parsed = parseInt(chromeBrand.version, 10);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          chromeMajor = parsed;
+        }
+      }
+    }
+
+    if (chromeMajor === null) {
+      const match = ua.match(/(?:Chrome|Chromium)\/(\d+)/i);
+      if (match) {
+        const parsed = parseInt(match[1], 10);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          chromeMajor = parsed;
+        }
+      }
+    }
+
+    return { chromeMajor, isEdge, isOpera };
+  }
+
+  /**
+   * Builds tailored setup, flag, or Chrome upgrade guidance based on AI status and Chrome version.
+   */
+  function buildSetupGuidance(aiStatus, browserInfo) {
+    const status = aiStatus || {};
+    const availability = status.availability || 'unavailable';
+    if (availability === 'available') {
+      return null;
+    }
+
+    const info = browserInfo || detectChromeInfo();
+    const chromeMajor = info.chromeMajor ?? null;
+    const preferred = status.preferredBackend || 'auto';
+    const dm = status.engines?.decision_model || {};
+    const lm = status.engines?.prompt_api || {};
+
+    if (availability === 'downloadable') {
+      return {
+        code: 'download_needed',
+        headline: 'On-device model download needed',
+        steps: [
+          'Click "Download Model" above (Chrome requires a click to start the download).',
+          'Keep Chrome open until the download finishes (~22 GB free disk space recommended by Chrome).'
+        ],
+        actions: [
+          { label: 'On-Device Internals', url: 'chrome://on-device-internals' }
+        ]
+      };
+    }
+
+    if (availability === 'downloading') {
+      return {
+        code: 'downloading',
+        headline: 'Model weights are downloading',
+        steps: [
+          'Chrome is downloading the on-device AI model in the background.',
+          'You can inspect download progress in Chrome’s on-device internals page.'
+        ],
+        actions: [
+          { label: 'On-Device Internals', url: 'chrome://on-device-internals' }
+        ]
+      };
+    }
+
+    const anyExposed = Boolean(dm.exposed || lm.exposed);
+    const selectedExposed =
+      preferred === 'decision_model'
+        ? Boolean(dm.exposed)
+        : preferred === 'prompt_api'
+          ? Boolean(lm.exposed)
+          : anyExposed;
+
+    // 1. Chrome version is too old for Built-in AI and no API is exposed
+    if (!anyExposed && chromeMajor !== null && chromeMajor < MIN_CHROME_PROMPT_API) {
+      return {
+        code: 'upgrade_chrome',
+        headline: `Update Chrome required (detected Chrome ${chromeMajor})`,
+        steps: [
+          `Chrome ${chromeMajor} is too old for Chrome Built-in AI. Update to Chrome ${MIN_CHROME_PROMPT_API}+ (Prompt API) or Chrome Canary/Dev ${MIN_CHROME_DECISION_MODEL}+ (Decisions API).`,
+          'Relaunch Chrome after updating, then open this popup again.'
+        ],
+        actions: [
+          { label: 'Update Chrome', url: 'chrome://settings/help' }
+        ]
+      };
+    }
+
+    // 2. User explicitly chose DecisionModel on a Chrome build older than M157
+    if (
+      preferred === 'decision_model' &&
+      !dm.exposed &&
+      chromeMajor !== null &&
+      chromeMajor < MIN_CHROME_DECISION_MODEL
+    ) {
+      return {
+        code: 'upgrade_for_decision_model',
+        headline: `DecisionModel needs Chrome ${MIN_CHROME_DECISION_MODEL}+ (you have Chrome ${chromeMajor})`,
+        steps: [
+          'Switch "AI Engine" above to "Auto" or "Prompt API (LanguageModel)" to run Gemini Nano on your current Chrome version.',
+          `Or upgrade to Chrome Canary/Dev ${MIN_CHROME_DECISION_MODEL}+ and enable chrome://flags/#decisions-api.`
+        ],
+        actions: [
+          { label: 'Update Chrome', url: 'chrome://settings/help' },
+          { label: 'Open #decisions-api', url: 'chrome://flags/#decisions-api' }
+        ]
+      };
+    }
+
+    // 3. Chrome is recent enough, but required flags are not enabled
+    if (!selectedExposed) {
+      if (preferred === 'decision_model') {
+        return {
+          code: 'enable_flags',
+          headline: 'Enable Chrome Decisions API flags',
+          steps: [
+            'Open #decisions-api and set it to Enabled.',
+            'Open #optimization-guide-on-device-model and set it to Enabled BypassPerfRequirement.',
+            'Click Relaunch in Chrome, then return here to download the model.'
+          ],
+          actions: [
+            { label: 'Flag: #decisions-api', url: 'chrome://flags/#decisions-api' },
+            { label: 'Flag: BypassPerfRequirement', url: 'chrome://flags/#optimization-guide-on-device-model' },
+            { label: 'Check Chrome Updates', url: 'chrome://settings/help' }
+          ]
+        };
+      }
+
+      if (preferred === 'prompt_api') {
+        return {
+          code: 'enable_flags',
+          headline: 'Enable Chrome Prompt API flags',
+          steps: [
+            'Open #prompt-api-for-gemini-nano and set it to Enabled.',
+            'Open #optimization-guide-on-device-model and set it to Enabled BypassPerfRequirement.',
+            'Click Relaunch in Chrome, then return here to download the model.'
+          ],
+          actions: [
+            { label: 'Flag: #prompt-api-for-gemini-nano', url: 'chrome://flags/#prompt-api-for-gemini-nano' },
+            { label: 'Flag: BypassPerfRequirement', url: 'chrome://flags/#optimization-guide-on-device-model' },
+            { label: 'Check Chrome Updates', url: 'chrome://settings/help' }
+          ]
+        };
+      }
+
+      const supportsDecisionsVersion =
+        chromeMajor === null || chromeMajor >= MIN_CHROME_DECISION_MODEL;
+      const actions = [];
+      if (supportsDecisionsVersion) {
+        actions.push({ label: 'Flag: #decisions-api', url: 'chrome://flags/#decisions-api' });
+      }
+      actions.push({
+        label: 'Flag: #prompt-api-for-gemini-nano',
+        url: 'chrome://flags/#prompt-api-for-gemini-nano'
+      });
+      actions.push({
+        label: 'Flag: BypassPerfRequirement',
+        url: 'chrome://flags/#optimization-guide-on-device-model'
+      });
+      actions.push({ label: 'Check Chrome Updates', url: 'chrome://settings/help' });
+
+      return {
+        code: 'enable_flags',
+        headline: 'Enable Chrome Built-in AI flags',
+        steps: [
+          supportsDecisionsVersion
+            ? 'Enable #decisions-api (fastest) or #prompt-api-for-gemini-nano.'
+            : `Enable #prompt-api-for-gemini-nano (or update to Chrome ${MIN_CHROME_DECISION_MODEL}+ for #decisions-api).`,
+          'Set #optimization-guide-on-device-model to Enabled BypassPerfRequirement.',
+          'Click Relaunch in Chrome, then reopen this popup to download the model.'
+        ],
+        actions
+      };
+    }
+
+    // 4. Flags ARE enabled (API is exposed), but Chrome reports unavailable
+    return {
+      code: 'hardware_or_profile_blocked',
+      headline: 'Flags are enabled, but Chrome reports model unavailable',
+      steps: [
+        'Set #optimization-guide-on-device-model to Enabled BypassPerfRequirement and relaunch Chrome.',
+        'Ensure you are not in Incognito/Guest mode and have ~22 GB free disk space.',
+        'Open On-Device Internals to inspect Chrome’s eligibility status, or check for Chrome updates.'
+      ],
+      actions: [
+        { label: 'Flag: BypassPerfRequirement', url: 'chrome://flags/#optimization-guide-on-device-model' },
+        { label: 'On-Device Internals', url: 'chrome://on-device-internals' },
+        { label: 'Check Chrome Updates', url: 'chrome://settings/help' }
+      ]
+    };
+  }
+
   const exported = {
+    MIN_CHROME_PROMPT_API,
+    MIN_CHROME_DECISION_MODEL,
     clampScore,
     tokenize,
     computeTokenSimilarity,
@@ -424,7 +639,9 @@
     parseDecisionModelResult,
     evaluateDecision,
     isNotInterestedMenuLabel,
-    getDismissLabelPriority
+    getDismissLabelPriority,
+    detectChromeInfo,
+    buildSetupGuidance
   };
 
   root.NanoX = root.NanoX || {};

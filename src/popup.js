@@ -8,7 +8,7 @@
     DECISION_MODEL_QUESTIONS,
     SUPPORTED_TAB_URLS
   } = globalThis.NanoX.constants;
-  const { evaluateDecision } = globalThis.NanoX.scoring;
+  const { evaluateDecision, detectChromeInfo, buildSetupGuidance } = globalThis.NanoX.scoring;
 
   let currentSettings = { ...DEFAULT_SETTINGS };
   let lastAiStatus = null;
@@ -43,7 +43,10 @@
     progressWrap: document.getElementById('download-progress-wrap'),
     progressFill: document.getElementById('download-progress-fill'),
     progressText: document.getElementById('download-progress-text'),
-    flagsHelp: document.getElementById('flags-help'),
+    setupGuide: document.getElementById('setup-guide'),
+    setupHeadline: document.getElementById('setup-headline'),
+    setupSteps: document.getElementById('setup-steps'),
+    setupActions: document.getElementById('setup-actions'),
 
     statAnalyzed: document.getElementById('stat-analyzed'),
     statHighlighted: document.getElementById('stat-highlighted'),
@@ -124,6 +127,55 @@
     return 'On-device AI';
   }
 
+  async function openChromePage(url, buttonEl) {
+    try {
+      await chrome.tabs.create({ url });
+    } catch (_) {
+      try {
+        await navigator.clipboard.writeText(url);
+        if (buttonEl) {
+          const prev = buttonEl.textContent;
+          buttonEl.textContent = 'Copied URL!';
+          setTimeout(() => {
+            buttonEl.textContent = prev;
+          }, 1200);
+        }
+      } catch (_) {
+        // Ignore clipboard errors
+      }
+    }
+  }
+
+  function renderSetupGuide(status) {
+    const guidance = buildSetupGuidance(status, detectChromeInfo(navigator));
+    if (!guidance) {
+      els.setupGuide.hidden = true;
+      return;
+    }
+
+    els.setupGuide.hidden = false;
+    els.setupGuide.dataset.code = guidance.code;
+    els.setupHeadline.textContent = guidance.headline;
+
+    els.setupSteps.textContent = '';
+    for (const step of guidance.steps) {
+      const li = document.createElement('li');
+      li.textContent = step;
+      els.setupSteps.appendChild(li);
+    }
+
+    els.setupActions.textContent = '';
+    for (const action of guidance.actions || []) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'setup-link-btn';
+      btn.textContent = action.label;
+      btn.title = `Open ${action.url}`;
+      btn.addEventListener('click', () => openChromePage(action.url, btn));
+      els.setupActions.appendChild(btn);
+    }
+  }
+
   function renderAiStatus(status) {
     lastAiStatus = status || null;
     const state = status?.availability || 'unavailable';
@@ -134,26 +186,24 @@
     if (state === 'available') {
       els.aiStatusLabel.textContent = `${engineName} Ready`;
       els.initAiBtn.hidden = true;
-      els.flagsHelp.hidden = true;
       els.progressWrap.hidden = true;
     } else if (state === 'downloadable') {
       els.aiStatusLabel.textContent = `${engineName} Download Needed`;
       els.initAiBtn.hidden = false;
       els.initAiBtn.disabled = false;
       els.initAiBtn.textContent = 'Download Model';
-      els.flagsHelp.hidden = true;
     } else if (state === 'downloading') {
       els.aiStatusLabel.textContent = `Downloading ${engineName}…`;
       els.initAiBtn.hidden = false;
       els.initAiBtn.disabled = false;
       els.initAiBtn.textContent = 'Resume / Check';
-      els.flagsHelp.hidden = true;
     } else {
       els.aiStatusLabel.textContent = `${engineName} Unavailable`;
       els.initAiBtn.hidden = true;
-      els.flagsHelp.hidden = false;
       els.progressWrap.hidden = true;
     }
+
+    renderSetupGuide(status);
   }
 
   async function refreshAiStatus() {

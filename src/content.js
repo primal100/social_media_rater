@@ -7,8 +7,13 @@
     NOT_INTERESTED_LABELS,
     FACEBOOK_DISMISS_LABELS
   } = globalThis.NanoX.constants;
-  const { findMostSimilarRecentPost, evaluateDecision, getDismissLabelPriority } =
-    globalThis.NanoX.scoring;
+  const {
+    findMostSimilarRecentPost,
+    evaluateDecision,
+    getDismissLabelPriority,
+    detectChromeInfo,
+    buildSetupGuidance
+  } = globalThis.NanoX.scoring;
 
   const MAX_CACHE_ENTRIES = 500;
   const MAX_RECENT_POSTS = 30;
@@ -1180,7 +1185,11 @@
     if (statusResp?.status?.availability) {
       aiReadyState = statusResp.status.availability;
       if (isPlatformEnabled() && (aiReadyState === 'downloadable' || aiReadyState === 'unavailable')) {
-        showSetupToast(statusResp.status.detail);
+        const guidance = buildSetupGuidance(statusResp.status, detectChromeInfo(navigator));
+        const msg = guidance
+          ? `${guidance.headline}. Open the Nano Feed Guard toolbar icon for one-click setup links.`
+          : statusResp.status.detail;
+        showSetupToast(msg);
       }
     }
 

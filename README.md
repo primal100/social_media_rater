@@ -17,7 +17,7 @@ Posts are visually highlighted by category and severity, annotated with an inlin
 - **`src/offscreen.html` + `src/offscreen.js`**: Runs Chrome's on-device AI in an offscreen document context (isolated from page CSP). In `auto` mode it prefers **`window.DecisionModel`** (evaluating four structured `type: "score"` questions in a single forward pass via `model.decide()`) and automatically falls back to **`LanguageModel`** (primed `baseSession` + `session.clone()` with JSON Schema `responseConstraint`).
 - **`src/background.js`**: Service worker coordinating the offscreen document, persistent settings/stats in `chrome.storage.local`, and toolbar badge status.
 - **`src/content.js` + `src/content.css`**: Platform-aware content script with dedicated adapters for **X** (`article[data-testid="tweet"]` + `[data-testid="caret"]`) and **Facebook** (top-level `[role="article"]` / `[aria-posinset]` feed units while ignoring nested comments/dialogs + `[aria-label="Actions for this post"]`). Uses `MutationObserver` + `IntersectionObserver`, caches scores across virtualized scrolling, tracks rolling feed similarity, renders inline pills + category highlights, and runs a serialized menu-click queue with an optional undo countdown.
-- **`src/popup.html` + `src/popup.js` + `src/popup.css`**: Control panel for AI engine selection & download progress, per-platform toggles (X & Facebook), highlighting thresholds, auto-dismiss toggle/thresholds/delay, session stats, and an inline test bench.
+- **`src/popup.html` + `src/popup.js` + `src/popup.css`**: Control panel for AI engine selection, automatic Chrome version & flag diagnostics with one-click `chrome://flags` / `chrome://settings/help` / `chrome://on-device-internals` buttons, model download progress, per-platform toggles (X & Facebook), highlighting thresholds, auto-dismiss toggle/thresholds/delay, session stats, and an inline test bench.
 
 ---
 
@@ -50,6 +50,7 @@ Posts are visually highlighted by category and severity, annotated with an inlin
   - `chrome.action.setBadgeText()` & `chrome.action.setBadgeBackgroundColor()` — renders toolbar icon badge status (`OFF`, `DL`, `!`, or auto-dismissed count) (`src/background.js`).
 - **Tabs API** *(scoped via `host_permissions` for X and Facebook origins)*:
   - `chrome.tabs.query()` & `chrome.tabs.sendMessage()` — clears cached scores and triggers re-scanning on open X and Facebook tabs (`src/popup.js`).
+  - `chrome.tabs.create()` — opens `chrome://settings/help`, `chrome://flags/#...`, and `chrome://on-device-internals` directly from the popup's guided setup panel (`src/popup.js`).
 
 ---
 

@@ -258,3 +258,99 @@ test('buildPostPrompt includes platform context when provided (Facebook)', () =>
   assert.match(prompt, /Author: Viral Daily Page/);
   assert.match(prompt, /Type AMEN/);
 });
+
+test('detectChromeInfo extracts Chrome major version from userAgentData or userAgent', () => {
+  const fromUad = scoring.detectChromeInfo({
+    userAgent: 'Mozilla/5.0 Chrome/140.0.0.0',
+    userAgentData: {
+      brands: [
+        { brand: 'Not.A/Brand', version: '99' },
+        { brand: 'Google Chrome', version: '158' }
+      ]
+    }
+  });
+  assert.equal(fromUad.chromeMajor, 158);
+
+  const fromUa = scoring.detectChromeInfo({
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.6834.110 Safari/537.36'
+  });
+  assert.equal(fromUa.chromeMajor, 132);
+});
+
+test('buildSetupGuidance instructs Chrome upgrade when Chrome is too old', () => {
+  const guidance = scoring.buildSetupGuidance(
+    {
+      availability: 'unavailable',
+      preferredBackend: 'auto',
+      engines: {
+        decision_model: { exposed: false, availability: 'unavailable' },
+        prompt_api: { exposed: false, availability: 'unavailable' }
+      }
+    },
+    { chromeMajor: 130 }
+  );
+
+  assert.equal(guidance.code, 'upgrade_chrome');
+  assert.match(guidance.headline, /Chrome 130/);
+  assert.ok(guidance.actions.some((a) => a.url === 'chrome://settings/help'));
+});
+
+test('buildSetupGuidance instructs upgrade or fallback when DecisionModel is selected on Chrome < 157', () => {
+  const guidance = scoring.buildSetupGuidance(
+    {
+      availability: 'unavailable',
+      preferredBackend: 'decision_model',
+      engines: {
+        decision_model: { exposed: false, availability: 'unavailable' },
+        prompt_api: { exposed: true, availability: 'available' }
+      }
+    },
+    { chromeMajor: 145 }
+  );
+
+  assert.equal(guidance.code, 'upgrade_for_decision_model');
+  assert.match(guidance.headline, /157\+/);
+  assert.ok(guidance.actions.some((a) => a.url === 'chrome://settings/help'));
+});
+
+test('buildSetupGuidance provides flag buttons when Chrome is new enough but flags are off', () => {
+  const guidance = scoring.buildSetupGuidance(
+    {
+      availability: 'unavailable',
+      preferredBackend: 'auto',
+      engines: {
+        decision_model: { exposed: false, availability: 'unavailable' },
+        prompt_api: { exposed: false, availability: 'unavailable' }
+      }
+    },
+    { chromeMajor: 158 }
+  );
+
+  assert.equal(guidance.code, 'enable_flags');
+  assert.ok(guidance.actions.some((a) => a.url === 'chrome://flags/#decisions-api'));
+  assert.ok(guidance.actions.some((a) => a.url === 'chrome://flags/#prompt-api-for-gemini-nano'));
+  assert.ok(
+    guidance.actions.some((a) => a.url === 'chrome://flags/#optimization-guide-on-device-model')
+  );
+});
+
+test('buildSetupGuidance detects hardware/profile block when flags are already enabled', () => {
+  const guidance = scoring.buildSetupGuidance(
+    {
+      availability: 'unavailable',
+      preferredBackend: 'auto',
+      engines: {
+        decision_model: { exposed: true, availability: 'unavailable' },
+        prompt_api: { exposed: true, availability: 'unavailable' }
+      }
+    },
+    { chromeMajor: 158 }
+  );
+
+  assert.equal(guidance.code, 'hardware_or_profile_blocked');
+  assert.ok(guidance.actions.some((a) => a.url === 'chrome://on-device-internals'));
+});
+
+test('buildSetupGuidance returns null when model is available', () => {
+  assert.equal(scoring.buildSetupGuidance({ availability: 'available' }, { chromeMajor: 158 }), null);
+});
