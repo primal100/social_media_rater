@@ -47,7 +47,7 @@ Posts are visually highlighted by category and severity, annotated with an inlin
   - `chrome.runtime.getContexts()` & `chrome.runtime.getURL()` — checks whether the offscreen document already exists before creating it (`src/background.js`).
 - **Storage API** *(requires `"storage"` permission)*:
   - `chrome.storage.local.get()` & `chrome.storage.local.set()` — persists thresholds, feature toggles, and session counters (`src/background.js`).
-  - `chrome.storage.onChanged` — pushes live setting and stat changes to active X tabs and the popup (`src/content.js`, `src/popup.js`).
+  - `chrome.storage.onChanged` — pushes live setting and stat changes to active X and Facebook tabs and the popup (`src/content.js`, `src/popup.js`).
 - **Action API**:
   - `chrome.action.setBadgeText()` & `chrome.action.setBadgeBackgroundColor()` — renders toolbar icon badge status (`OFF`, `DL`, `!`, or auto-dismissed count) (`src/background.js`).
 - **Tabs API** *(scoped via `host_permissions` for X and Facebook origins)*:
@@ -72,7 +72,7 @@ Requires **Google Chrome** (desktop) with Built-in AI enabled:
 ### 2. Load the Extension
 1. Open `chrome://extensions` in Chrome.
 2. Enable **Developer mode** (top-right toggle).
-3. Click **Load unpacked** and select this repository folder (`/home/epalman/nano_social_media`).
+3. Click **Load unpacked** and select this repository folder.
 
 ### 3. Initialize On-Device AI
 1. Click the **Nano Feed Guard** icon in Chrome's toolbar.
