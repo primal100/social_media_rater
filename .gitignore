@@ -1,0 +1,22 @@
+# Chrome extension packaging & signing keys
+*.crx
+*.pem
+*.zip
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Editor & IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs & temporary files
+*.log
+.env
+.env.*
+node_modules/
