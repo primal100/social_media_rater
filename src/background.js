@@ -3,10 +3,50 @@ importScripts('shared/constants.js', 'shared/scoring.js');
 (function () {
   'use strict';
 
-  const { DEFAULT_SETTINGS, DEFAULT_STATS, MESSAGE_TYPES } = globalThis.NanoX.constants;
+  const {
+    GEMINI_API_BASE_URL,
+    DEFAULT_SETTINGS,
+    DEFAULT_STATS,
+    MESSAGE_TYPES,
+    GEMINI_RESPONSE_SCHEMA,
+    SYSTEM_PROMPT,
+    FEW_SHOT_PROMPTS
+  } = globalThis.NanoX.constants;
+  const {
+    buildGeminiRequestBody,
+    extractGeminiResponseText,
+    parseModelResponse
+  } = globalThis.NanoX.scoring;
 
-  const OFFSCREEN_DOCUMENT_PATH = 'src/offscreen.html';
-  let creatingOffscreenPromise = null;
+  const MAX_CONCURRENT_REQUESTS = 3;
+  let activeRequests = 0;
+  const requestQueue = [];
+
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  function enqueueGeminiTask(fn) {
+    return new Promise((resolve, reject) => {
+      const run = () => {
+        activeRequests += 1;
+        Promise.resolve()
+          .then(fn)
+          .then(resolve, reject)
+          .finally(() => {
+            activeRequests -= 1;
+            const next = requestQueue.shift();
+            if (next) next();
+          });
+      };
+
+      if (activeRequests < MAX_CONCURRENT_REQUESTS) {
+        run();
+      } else {
+        requestQueue.push(run);
+      }
+    });
+  }
 
   async function ensureDefaults() {
     const stored = await chrome.storage.local.get(['settings', 'stats']);
@@ -14,7 +54,11 @@ importScripts('shared/constants.js', 'shared/scoring.js');
     if (!stored.settings) {
       updates.settings = { ...DEFAULT_SETTINGS };
     } else {
-      updates.settings = { ...DEFAULT_SETTINGS, ...stored.settings };
+      updates.settings = {
+        ...DEFAULT_SETTINGS,
+        ...stored.settings,
+        modelBackend: 'gemini_api'
+      };
     }
     if (!stored.stats) {
       updates.stats = { ...DEFAULT_STATS };
@@ -22,12 +66,17 @@ importScripts('shared/constants.js', 'shared/scoring.js');
       updates.stats = { ...DEFAULT_STATS, ...stored.stats };
     }
     await chrome.storage.local.set(updates);
-    await refreshActionBadge(updates.settings, updates.stats);
+    const availability = updates.settings.geminiApiKey?.trim() ? 'available' : 'unavailable';
+    await refreshActionBadge(updates.settings, updates.stats, availability);
   }
 
   async function getSettings() {
     const { settings } = await chrome.storage.local.get('settings');
-    return { ...DEFAULT_SETTINGS, ...(settings || {}) };
+    return {
+      ...DEFAULT_SETTINGS,
+      ...(settings || {}),
+      modelBackend: 'gemini_api'
+    };
   }
 
   async function getStats() {
@@ -39,6 +88,8 @@ importScripts('shared/constants.js', 'shared/scoring.js');
     try {
       const s = settings || (await getSettings());
       const st = stats || (await getStats());
+      const availability =
+        aiAvailability || (s.geminiApiKey && s.geminiApiKey.trim() ? 'available' : 'unavailable');
 
       if (!s.enabled) {
         await chrome.action.setBadgeText({ text: 'OFF' });
@@ -46,15 +97,9 @@ importScripts('shared/constants.js', 'shared/scoring.js');
         return;
       }
 
-      if (aiAvailability === 'downloadable') {
-        await chrome.action.setBadgeText({ text: 'DL' });
+      if (availability === 'unavailable') {
+        await chrome.action.setBadgeText({ text: 'KEY' });
         await chrome.action.setBadgeBackgroundColor({ color: '#d97706' });
-        return;
-      }
-
-      if (aiAvailability === 'unavailable') {
-        await chrome.action.setBadgeText({ text: '!' });
-        await chrome.action.setBadgeBackgroundColor({ color: '#dc2626' });
         return;
       }
 
@@ -70,53 +115,153 @@ importScripts('shared/constants.js', 'shared/scoring.js');
     }
   }
 
-  async function hasOffscreenDocument() {
-    if (typeof chrome.runtime.getContexts === 'function') {
-      const contexts = await chrome.runtime.getContexts({
-        contextTypes: ['OFFSCREEN_DOCUMENT'],
-        documentUrls: [chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH)]
-      });
-      return contexts.length > 0;
-    }
-    return false;
+  function resolveGeminiConfig(settings, payload) {
+    const apiKey = String(payload?.geminiApiKey ?? settings.geminiApiKey ?? '').trim();
+    const model = String(
+      payload?.geminiModel || settings.geminiModel || DEFAULT_SETTINGS.geminiModel
+    ).trim();
+    return { apiKey, model };
   }
 
-  async function ensureOffscreenDocument() {
-    if (await hasOffscreenDocument()) {
-      return;
+  async function parseApiError(response) {
+    let apiMessage = '';
+    try {
+      const json = await response.json();
+      apiMessage = json?.error?.message || '';
+    } catch (_) {
+      try {
+        apiMessage = (await response.text()).slice(0, 180);
+      } catch (_) {
+        // Ignore body read error
+      }
     }
 
-    if (creatingOffscreenPromise) {
-      await creatingOffscreenPromise;
-      return;
+    if (response.status === 400 && /api key/i.test(apiMessage)) {
+      return 'Invalid Gemini API key. Check your key in the popup.';
+    }
+    if (response.status === 401 || response.status === 403) {
+      return apiMessage
+        ? `Gemini API auth error (${response.status}): ${apiMessage}`
+        : `Gemini API key rejected (${response.status}). Check your key in the popup.`;
+    }
+    if (response.status === 404) {
+      return apiMessage
+        ? `Gemini model not found: ${apiMessage}`
+        : 'Selected Gemini model was not found. Try switching models in the popup.';
+    }
+    if (response.status === 429) {
+      return 'Gemini API rate limit reached (HTTP 429).';
+    }
+    return apiMessage
+      ? `Gemini API error (${response.status}): ${apiMessage}`
+      : `Gemini API request failed (HTTP ${response.status}).`;
+  }
+
+  async function checkGeminiStatus(settings, options = {}) {
+    const { apiKey, model } = resolveGeminiConfig(settings, options);
+
+    if (!apiKey) {
+      return {
+        availability: 'unavailable',
+        activeEngine: 'gemini_api',
+        preferredBackend: 'gemini_api',
+        missingApiKey: true,
+        model,
+        detail: 'Add your Gemini API key in the popup to score posts.'
+      };
     }
 
-    creatingOffscreenPromise = chrome.offscreen
-      .createDocument({
-        url: OFFSCREEN_DOCUMENT_PATH,
-        reasons: ['DOM_PARSER'],
-        justification: 'Run Chrome Built-in Gemini Nano Prompt API in a document context for X feed analysis.'
-      })
-      .catch(async (err) => {
-        // Ignore race where document was already created
-        if (!/single offscreen document/i.test(String(err))) {
-          throw err;
+    if (options.verify) {
+      try {
+        const url = `${GEMINI_API_BASE_URL}/${encodeURIComponent(model)}`;
+        const resp = await fetch(url, {
+          method: 'GET',
+          headers: {
+            'x-goog-api-key': apiKey
+          }
+        });
+        if (!resp.ok) {
+          const errMsg = await parseApiError(resp);
+          return {
+            availability: 'unavailable',
+            activeEngine: 'gemini_api',
+            preferredBackend: 'gemini_api',
+            missingApiKey: false,
+            model,
+            detail: errMsg
+          };
         }
-      })
-      .finally(() => {
-        creatingOffscreenPromise = null;
-      });
+      } catch (err) {
+        return {
+          availability: 'unavailable',
+          activeEngine: 'gemini_api',
+          preferredBackend: 'gemini_api',
+          missingApiKey: false,
+          model,
+          detail: `Could not reach Gemini API: ${err?.message || String(err)}`
+        };
+      }
+    }
 
-    await creatingOffscreenPromise;
+    return {
+      availability: 'available',
+      activeEngine: 'gemini_api',
+      preferredBackend: 'gemini_api',
+      missingApiKey: false,
+      model,
+      detail: `Gemini API (${model}) is ready. Local on-device models are currently turned off.`
+    };
   }
 
-  async function forwardToOffscreen(type, payload) {
-    await ensureOffscreenDocument();
-    return await chrome.runtime.sendMessage({
-      target: 'offscreen',
-      type,
-      payload
-    });
+  async function callGeminiAnalyze(postPayload, settings) {
+    const { apiKey, model } = resolveGeminiConfig(settings, postPayload);
+    if (!apiKey) {
+      throw new Error('Missing Gemini API key. Open the Nano Feed Guard popup to add your key.');
+    }
+
+    const url = `${GEMINI_API_BASE_URL}/${encodeURIComponent(model)}:generateContent`;
+    const body = buildGeminiRequestBody(
+      postPayload,
+      SYSTEM_PROMPT,
+      FEW_SHOT_PROMPTS,
+      GEMINI_RESPONSE_SCHEMA
+    );
+
+    const maxAttempts = 2;
+    let lastError = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        body: JSON.stringify(body)
+      });
+
+      if (resp.ok) {
+        const data = await resp.json();
+        const rawText = extractGeminiResponseText(data);
+        const scores = parseModelResponse(rawText, postPayload.feedSimilarity || 0);
+        return {
+          ok: true,
+          scores,
+          model
+        };
+      }
+
+      const errMsg = await parseApiError(resp);
+      lastError = new Error(errMsg);
+
+      if ((resp.status === 429 || resp.status === 503) && attempt < maxAttempts) {
+        await sleep(1200 * attempt);
+        continue;
+      }
+      throw lastError;
+    }
+
+    throw lastError || new Error('Gemini API request failed.');
   }
 
   chrome.runtime.onInstalled.addListener(() => {
@@ -137,29 +282,24 @@ importScripts('shared/constants.js', 'shared/scoring.js');
         switch (message.type) {
           case MESSAGE_TYPES.CHECK_AI_STATUS: {
             const currentSettings = await getSettings();
-            const modelBackend = message.payload?.modelBackend || currentSettings.modelBackend || 'auto';
-            const result = await forwardToOffscreen(MESSAGE_TYPES.CHECK_AI_STATUS, { modelBackend });
-            if (result?.status?.availability) {
-              await refreshActionBadge(currentSettings, null, result.status.availability);
-            }
-            sendResponse(result);
+            const status = await checkGeminiStatus(currentSettings, message.payload || {});
+            await refreshActionBadge(currentSettings, null, status.availability);
+            sendResponse({ ok: true, status });
             break;
           }
 
           case MESSAGE_TYPES.ANALYZE_POST: {
             const currentSettings = await getSettings();
-            const payload = {
-              ...(message.payload || {}),
-              modelBackend: message.payload?.modelBackend || currentSettings.modelBackend || 'auto'
-            };
-            const result = await forwardToOffscreen(MESSAGE_TYPES.ANALYZE_POST, payload);
+            const payload = message.payload || {};
+            const result = await enqueueGeminiTask(() =>
+              callGeminiAnalyze(payload, currentSettings)
+            );
             sendResponse(result);
             break;
           }
 
           case MESSAGE_TYPES.RESET_SESSION: {
-            const result = await forwardToOffscreen(MESSAGE_TYPES.RESET_SESSION);
-            sendResponse(result);
+            sendResponse({ ok: true });
             break;
           }
 
@@ -171,7 +311,11 @@ importScripts('shared/constants.js', 'shared/scoring.js');
 
           case MESSAGE_TYPES.UPDATE_SETTINGS: {
             const current = await getSettings();
-            const merged = { ...current, ...(message.payload || {}) };
+            const merged = {
+              ...current,
+              ...(message.payload || {}),
+              modelBackend: 'gemini_api'
+            };
             await chrome.storage.local.set({ settings: merged });
             await refreshActionBadge(merged, null);
             sendResponse({ ok: true, settings: merged });

@@ -417,3 +417,75 @@ test('buildSetupGuidance detects hardware/profile block when flags are already e
 test('buildSetupGuidance returns null when model is available', () => {
   assert.equal(scoring.buildSetupGuidance({ availability: 'available' }, { chromeMajor: 158 }), null);
 });
+
+test('buildGeminiRequestBody formats systemInstruction, few-shot turns, and JSON responseSchema', () => {
+  const body = scoring.buildGeminiRequestBody(
+    {
+      platform: 'X',
+      author: '@tester',
+      text: 'Comment YES and I will DM you the secret!',
+      feedSimilarity: 0
+    },
+    constants.SYSTEM_PROMPT,
+    constants.FEW_SHOT_PROMPTS,
+    constants.GEMINI_RESPONSE_SCHEMA
+  );
+
+  assert.equal(body.systemInstruction.parts[0].text, constants.SYSTEM_PROMPT);
+  assert.equal(body.contents.length, constants.FEW_SHOT_PROMPTS.length + 1);
+  assert.equal(body.contents[0].role, 'user');
+  assert.equal(body.contents[1].role, 'model');
+  assert.equal(body.contents[body.contents.length - 1].role, 'user');
+  assert.match(body.contents[body.contents.length - 1].parts[0].text, /Comment YES/);
+  assert.equal(body.generationConfig.responseMimeType, 'application/json');
+  assert.equal(body.generationConfig.responseSchema.type, 'OBJECT');
+  assert.equal('additionalProperties' in body.generationConfig.responseSchema, false);
+});
+
+test('extractGeminiResponseText extracts candidate text and throws clear errors on empty/blocked replies', () => {
+  const text = scoring.extractGeminiResponseText({
+    candidates: [
+      {
+        content: {
+          parts: [
+            { text: '{"engagement_farming":80,' },
+            { text: '"ragebait":10,"repetitiveness":20,"abusive":0,"ai_slop":30,"ai_generated":40,"reason":"Bait."}' }
+          ]
+        }
+      }
+    ]
+  });
+  const parsed = scoring.parseModelResponse(text, 0);
+  assert.equal(parsed.engagement_farming, 80);
+  assert.equal(parsed.reason, 'Bait.');
+
+  assert.throws(
+    () =>
+      scoring.extractGeminiResponseText({
+        candidates: [],
+        promptFeedback: { blockReason: 'SAFETY' }
+      }),
+    /blocked this post \(SAFETY\)/
+  );
+
+  assert.throws(
+    () =>
+      scoring.extractGeminiResponseText({
+        error: { message: 'API key not valid.' }
+      }),
+    /API key not valid/
+  );
+});
+
+test('buildSetupGuidance provides AI Studio link when Gemini API key is missing', () => {
+  const guidance = scoring.buildSetupGuidance({
+    availability: 'unavailable',
+    activeEngine: 'gemini_api',
+    preferredBackend: 'gemini_api',
+    missingApiKey: true
+  });
+
+  assert.equal(guidance.code, 'missing_api_key');
+  assert.match(guidance.headline, /Gemini API key required/);
+  assert.ok(guidance.actions.some((a) => a.url === 'https://aistudio.google.com/apikey'));
+});

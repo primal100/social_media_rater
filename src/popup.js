@@ -5,19 +5,20 @@
     DEFAULT_SETTINGS,
     DEFAULT_STATS,
     MESSAGE_TYPES,
-    DECISION_MODEL_QUESTIONS,
     SUPPORTED_TAB_URLS
   } = globalThis.NanoX.constants;
   const { evaluateDecision, detectChromeInfo, buildSetupGuidance } = globalThis.NanoX.scoring;
 
   let currentSettings = { ...DEFAULT_SETTINGS };
-  let lastAiStatus = null;
 
   const els = {
     enabled: document.getElementById('enabled'),
     enableX: document.getElementById('enableX'),
     enableFacebook: document.getElementById('enableFacebook'),
-    modelBackend: document.getElementById('modelBackend'),
+    geminiApiKey: document.getElementById('geminiApiKey'),
+    toggleKeyBtn: document.getElementById('toggle-key-btn'),
+    saveKeyBtn: document.getElementById('save-key-btn'),
+    geminiModel: document.getElementById('geminiModel'),
     showBadges: document.getElementById('showBadges'),
     highlightPosts: document.getElementById('highlightPosts'),
     dimRepetitivePosts: document.getElementById('dimRepetitivePosts'),
@@ -43,10 +44,6 @@
     aiDot: document.getElementById('ai-dot'),
     aiStatusLabel: document.getElementById('ai-status-label'),
     aiDetail: document.getElementById('ai-detail'),
-    initAiBtn: document.getElementById('init-ai-btn'),
-    progressWrap: document.getElementById('download-progress-wrap'),
-    progressFill: document.getElementById('download-progress-fill'),
-    progressText: document.getElementById('download-progress-text'),
     setupGuide: document.getElementById('setup-guide'),
     setupHeadline: document.getElementById('setup-headline'),
     setupSteps: document.getElementById('setup-steps'),
@@ -81,7 +78,8 @@
     els.enabled.checked = Boolean(currentSettings.enabled);
     els.enableX.checked = Boolean(currentSettings.enableX);
     els.enableFacebook.checked = Boolean(currentSettings.enableFacebook);
-    els.modelBackend.value = currentSettings.modelBackend || 'auto';
+    els.geminiApiKey.value = currentSettings.geminiApiKey || '';
+    els.geminiModel.value = currentSettings.geminiModel || DEFAULT_SETTINGS.geminiModel;
     els.showBadges.checked = Boolean(currentSettings.showBadges);
     els.highlightPosts.checked = Boolean(currentSettings.highlightPosts);
     els.dimRepetitivePosts.checked = Boolean(currentSettings.dimRepetitivePosts);
@@ -132,13 +130,7 @@
     });
   }
 
-  function engineDisplayName(engine) {
-    if (engine === 'decision_model') return 'DecisionModel';
-    if (engine === 'prompt_api') return 'Prompt API (Nano)';
-    return 'On-device AI';
-  }
-
-  async function openChromePage(url, buttonEl) {
+  async function openExternalOrChromePage(url, buttonEl) {
     try {
       await chrome.tabs.create({ url });
     } catch (_) {
@@ -182,141 +174,67 @@
       btn.className = 'setup-link-btn';
       btn.textContent = action.label;
       btn.title = `Open ${action.url}`;
-      btn.addEventListener('click', () => openChromePage(action.url, btn));
+      btn.addEventListener('click', () => openExternalOrChromePage(action.url, btn));
       els.setupActions.appendChild(btn);
     }
   }
 
   function renderAiStatus(status) {
-    lastAiStatus = status || null;
     const state = status?.availability || 'unavailable';
-    const engineName = engineDisplayName(status?.activeEngine);
     els.aiDot.className = `status-dot status-${state}`;
     els.aiDetail.textContent = status?.detail || '';
 
     if (state === 'available') {
-      els.aiStatusLabel.textContent = `${engineName} Ready`;
-      els.initAiBtn.hidden = true;
-      els.progressWrap.hidden = true;
-    } else if (state === 'downloadable') {
-      els.aiStatusLabel.textContent = `${engineName} Download Needed`;
-      els.initAiBtn.hidden = false;
-      els.initAiBtn.disabled = false;
-      els.initAiBtn.textContent = 'Download Model';
-    } else if (state === 'downloading') {
-      els.aiStatusLabel.textContent = `Downloading ${engineName}…`;
-      els.initAiBtn.hidden = false;
-      els.initAiBtn.disabled = false;
-      els.initAiBtn.textContent = 'Resume / Check';
+      els.aiStatusLabel.textContent = 'Gemini API Ready';
+    } else if (status?.missingApiKey) {
+      els.aiStatusLabel.textContent = 'Gemini API Key Needed';
     } else {
-      els.aiStatusLabel.textContent = `${engineName} Unavailable`;
-      els.initAiBtn.hidden = true;
-      els.progressWrap.hidden = true;
+      els.aiStatusLabel.textContent = 'Gemini API Error';
     }
 
     renderSetupGuide(status);
   }
 
-  async function refreshAiStatus() {
+  async function refreshAiStatus(options = {}) {
     const resp = await sendMessageAsync({
       type: MESSAGE_TYPES.CHECK_AI_STATUS,
-      payload: { modelBackend: currentSettings.modelBackend || 'auto' }
+      payload: {
+        verify: Boolean(options.verify),
+        geminiModel: currentSettings.geminiModel || DEFAULT_SETTINGS.geminiModel
+      }
     });
     if (resp?.status) {
       renderAiStatus(resp.status);
-    } else {
-      renderAiStatus({
-        availability: 'unavailable',
-        activeEngine: 'none',
-        detail: resp?.error || 'Could not reach offscreen AI engine.'
-      });
+      return resp.status;
     }
-  }
-
-  function getPopupDecisionModelApi() {
-    return typeof globalThis.DecisionModel !== 'undefined' ? globalThis.DecisionModel : null;
-  }
-
-  function getPopupLanguageModelApi() {
-    if (typeof globalThis.LanguageModel !== 'undefined') {
-      return globalThis.LanguageModel;
-    }
-    if (globalThis.ai && globalThis.ai.languageModel) {
-      return globalThis.ai.languageModel;
-    }
-    return null;
-  }
-
-  // Directly invokes DecisionModel.create() or LanguageModel.create() on button click
-  // so Chrome receives the required user gesture for on-device weight download.
-  async function initializeAiFromUserGesture() {
-    const targetEngine =
-      lastAiStatus?.activeEngine && lastAiStatus.activeEngine !== 'none'
-        ? lastAiStatus.activeEngine
-        : currentSettings.modelBackend === 'prompt_api'
-          ? 'prompt_api'
-          : 'decision_model';
-
-    const dmApi = getPopupDecisionModelApi();
-    const lmApi = getPopupLanguageModelApi();
-
-    const useDecisionModel = targetEngine === 'decision_model' && Boolean(dmApi);
-    if (!useDecisionModel && !lmApi) {
-      renderAiStatus({
-        availability: 'unavailable',
-        activeEngine: 'none',
-        detail: 'Neither DecisionModel nor LanguageModel is exposed in this Chrome build.'
-      });
-      return;
-    }
-
-    els.initAiBtn.disabled = true;
-    els.initAiBtn.textContent = 'Downloading…';
-    els.progressWrap.hidden = false;
-    els.progressFill.style.width = '5%';
-    els.progressText.textContent = '0%';
-
-    const monitor = (m) => {
-      m.addEventListener('downloadprogress', (e) => {
-        const pct = Math.min(100, Math.max(0, Math.round((e.loaded || 0) * 100)));
-        els.progressFill.style.width = `${pct}%`;
-        els.progressText.textContent = `${pct}%`;
-      });
+    const fallback = {
+      availability: 'unavailable',
+      activeEngine: 'gemini_api',
+      preferredBackend: 'gemini_api',
+      detail: resp?.error || 'Could not reach background service worker.'
     };
+    renderAiStatus(fallback);
+    return fallback;
+  }
+
+  async function saveApiKeyAndVerify() {
+    const trimmedKey = (els.geminiApiKey.value || '').trim();
+    els.geminiApiKey.value = trimmedKey;
+    els.saveKeyBtn.disabled = true;
+    els.saveKeyBtn.textContent = trimmedKey ? 'Verifying…' : 'Saving…';
 
     try {
-      let session;
-      if (useDecisionModel) {
-        try {
-          session = await dmApi.create({
-            questions: DECISION_MODEL_QUESTIONS,
-            expectedInputs: [{ type: 'text', languages: ['en'] }],
-            monitor
-          });
-        } catch (_) {
-          session = await dmApi.create({
-            questions: DECISION_MODEL_QUESTIONS,
-            monitor
-          });
-        }
-      } else {
-        session = await lmApi.create({ monitor });
+      await savePartialSettings({
+        geminiApiKey: trimmedKey,
+        geminiModel: els.geminiModel.value
+      });
+      const status = await refreshAiStatus({ verify: Boolean(trimmedKey) });
+      if (status?.availability === 'available') {
+        await rescanOpenFeedTabs();
       }
-
-      if (session && typeof session.destroy === 'function') {
-        session.destroy();
-      }
-
-      els.progressFill.style.width = '100%';
-      els.progressText.textContent = '100%';
-
-      await sendMessageAsync({ type: MESSAGE_TYPES.RESET_SESSION });
-      await refreshAiStatus();
-      await rescanOpenFeedTabs();
-    } catch (err) {
-      els.aiDetail.textContent = `Initialization failed: ${err?.message || String(err)}`;
-      els.initAiBtn.disabled = false;
-      els.initAiBtn.textContent = 'Retry Download';
+    } finally {
+      els.saveKeyBtn.disabled = false;
+      els.saveKeyBtn.textContent = 'Save';
     }
   }
 
@@ -342,7 +260,7 @@
     els.testRunBtn.disabled = true;
     els.testRunBtn.textContent = 'Scoring…';
     els.testResult.hidden = false;
-    els.testResult.textContent = 'Running Gemini Nano on-device…';
+    els.testResult.textContent = `Running Gemini API (${currentSettings.geminiModel})…`;
 
     try {
       const resp = await sendMessageAsync({
@@ -353,8 +271,7 @@
           text,
           quotedText: '',
           hasMedia: false,
-          feedSimilarity: 0,
-          modelBackend: currentSettings.modelBackend || 'auto'
+          feedSimilarity: 0
         }
       });
 
@@ -365,9 +282,9 @@
 
       const s = resp.scores;
       const decision = evaluateDecision(s, currentSettings);
-      const engineUsed = resp.model === 'decision-model' ? 'DecisionModel' : 'Prompt API (Gemini Nano)';
+      const modelUsed = resp.model || currentSettings.geminiModel;
       const lines = [
-        `Engine: ${engineUsed}`,
+        `Model: ${modelUsed} (Gemini API)`,
         `Engagement Farming: ${s.engagement_farming}/100`,
         `Ragebait: ${s.ragebait}/100`,
         `Repetitiveness: ${s.repetitiveness}/100`,
@@ -396,11 +313,27 @@
     els.enableFacebook.addEventListener('change', () => {
       savePartialSettings({ enableFacebook: els.enableFacebook.checked });
     });
-    els.modelBackend.addEventListener('change', async () => {
-      await savePartialSettings({ modelBackend: els.modelBackend.value });
-      await sendMessageAsync({ type: MESSAGE_TYPES.RESET_SESSION });
-      await refreshAiStatus();
+
+    els.toggleKeyBtn.addEventListener('click', () => {
+      const showing = els.geminiApiKey.type === 'text';
+      els.geminiApiKey.type = showing ? 'password' : 'text';
+      els.toggleKeyBtn.textContent = showing ? 'Show' : 'Hide';
     });
+
+    els.saveKeyBtn.addEventListener('click', saveApiKeyAndVerify);
+    els.geminiApiKey.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        saveApiKeyAndVerify();
+      }
+    });
+
+    els.geminiModel.addEventListener('change', async () => {
+      await savePartialSettings({ geminiModel: els.geminiModel.value });
+      await refreshAiStatus({ verify: Boolean(currentSettings.geminiApiKey?.trim()) });
+      await rescanOpenFeedTabs();
+    });
+
     els.showBadges.addEventListener('change', () => {
       savePartialSettings({ showBadges: els.showBadges.checked });
     });
@@ -439,7 +372,6 @@
       });
     }
 
-    els.initAiBtn.addEventListener('click', initializeAiFromUserGesture);
     els.testRunBtn.addEventListener('click', runTestBench);
 
     els.rescanBtn.addEventListener('click', async () => {

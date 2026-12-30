@@ -1,11 +1,21 @@
 (function (root) {
   'use strict';
 
+  const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
+
+  const GEMINI_MODELS = Object.freeze([
+    { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Fastest)' },
+    { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Balanced)' },
+    { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' }
+  ]);
+
   const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
     enableX: true,
     enableFacebook: true,
-    modelBackend: 'auto', // 'auto' | 'decision_model' | 'prompt_api'
+    modelBackend: 'gemini_api', // 'gemini_api' (local models disabled for now)
+    geminiApiKey: '',
+    geminiModel: 'gemini-2.5-flash-lite',
     showBadges: true,
     highlightPosts: true,
     highlightThreshold: 45,
@@ -90,8 +100,30 @@
     additionalProperties: false
   });
 
+  const GEMINI_RESPONSE_SCHEMA = Object.freeze({
+    type: 'OBJECT',
+    properties: {
+      engagement_farming: { type: 'INTEGER' },
+      ragebait: { type: 'INTEGER' },
+      repetitiveness: { type: 'INTEGER' },
+      abusive: { type: 'INTEGER' },
+      ai_slop: { type: 'INTEGER' },
+      ai_generated: { type: 'INTEGER' },
+      reason: { type: 'STRING' }
+    },
+    required: [
+      'engagement_farming',
+      'ragebait',
+      'repetitiveness',
+      'abusive',
+      'ai_slop',
+      'ai_generated',
+      'reason'
+    ]
+  });
+
   const SYSTEM_PROMPT = [
-    'You are a fast, calibrated social-media content classifier running on-device.',
+    'You are a fast, calibrated social-media content classifier.',
     'Given a social media post (from X/Twitter or Facebook) and optional similarity context from recent posts in the same feed, rate the post on six dimensions from 0 to 100 (integer):',
     '1. engagement_farming (0-100): Manufactured engagement tactics — clickbait hooks, "like/repost/share if you agree", "comment X and I will DM you", "type AMEN", fake trivia/obvious wrong answers to bait corrections, AI-slop sympathy bait, giveaway/follow-back bait, sensationalist thread-bait ("1/ 🧵"), recycled viral prompts, or pure reply-bait questions.',
     '2. ragebait (0-100): Deliberately inflammatory, polarizing, bad-faith, or outrage-maximizing framing designed to provoke anger, tribal pile-ons, or heated arguments rather than inform or entertain.',
@@ -223,10 +255,13 @@
   ]);
 
   const exported = {
+    GEMINI_API_BASE_URL,
+    GEMINI_MODELS,
     DEFAULT_SETTINGS,
     DEFAULT_STATS,
     MESSAGE_TYPES,
     RESPONSE_JSON_SCHEMA,
+    GEMINI_RESPONSE_SCHEMA,
     SYSTEM_PROMPT,
     FEW_SHOT_PROMPTS,
     DECISION_SCORE_OPTIONS,

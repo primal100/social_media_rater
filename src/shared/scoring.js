@@ -121,12 +121,97 @@
   }
 
   /**
-   * Parses Gemini Nano's response (strict JSON or JSON embedded in markdown/prose)
+   * Builds the Gemini generateContent request body with system instruction,
+   * few-shot calibration examples, and structured JSON output schema.
+   */
+  function buildGeminiRequestBody(postPayload, systemPrompt, fewShotPrompts, responseSchema) {
+    const contents = [];
+
+    if (Array.isArray(fewShotPrompts)) {
+      for (const turn of fewShotPrompts) {
+        if (!turn || !turn.content) continue;
+        contents.push({
+          role: turn.role === 'assistant' ? 'model' : 'user',
+          parts: [{ text: String(turn.content) }]
+        });
+      }
+    }
+
+    contents.push({
+      role: 'user',
+      parts: [{ text: buildPostPrompt(postPayload) }]
+    });
+
+    const generationConfig = {
+      temperature: 0.1,
+      responseMimeType: 'application/json'
+    };
+
+    if (responseSchema && typeof responseSchema === 'object') {
+      generationConfig.responseSchema = responseSchema;
+    }
+
+    const body = {
+      contents,
+      generationConfig
+    };
+
+    if (systemPrompt && typeof systemPrompt === 'string') {
+      body.systemInstruction = {
+        parts: [{ text: systemPrompt }]
+      };
+    }
+
+    return body;
+  }
+
+  /**
+   * Extracts raw model text from a Gemini generateContent JSON response.
+   */
+  function extractGeminiResponseText(apiResponse) {
+    if (!apiResponse || typeof apiResponse !== 'object') {
+      throw new Error('Empty response from Gemini API.');
+    }
+
+    if (apiResponse.error && apiResponse.error.message) {
+      throw new Error(`Gemini API error: ${apiResponse.error.message}`);
+    }
+
+    const candidates = Array.isArray(apiResponse.candidates) ? apiResponse.candidates : [];
+    if (candidates.length === 0) {
+      const blockReason = apiResponse.promptFeedback?.blockReason;
+      if (blockReason) {
+        throw new Error(`Gemini API blocked this post (${blockReason}).`);
+      }
+      throw new Error('Gemini API returned no candidates.');
+    }
+
+    const first = candidates[0];
+    const parts = Array.isArray(first?.content?.parts) ? first.content.parts : [];
+    const text = parts
+      .map((p) => (typeof p?.text === 'string' ? p.text : ''))
+      .join('')
+      .trim();
+
+    if (!text) {
+      const finishReason = first?.finishReason;
+      throw new Error(
+        finishReason
+          ? `Gemini API returned empty text (finishReason: ${finishReason}).`
+          : 'Gemini API returned empty text.'
+      );
+    }
+
+    return text;
+  }
+
+  /**
+   * Parses model response (strict JSON or JSON embedded in markdown/prose)
    * and normalizes scores.
    */
   function parseModelResponse(rawText, feedSimilarity = 0) {
     if (typeof rawText !== 'string' || !rawText.trim()) {
-      throw new Error('Empty response from Gemini Nano.');
+      throw new Error('Empty response from Gemini.');
     }
 
     let cleaned = rawText.trim();
@@ -139,13 +224,13 @@
     } catch (_) {
       const match = cleaned.match(/\{[\s\S]*\}/);
       if (!match) {
-        throw new Error(`Could not locate JSON object in Nano output: ${cleaned.slice(0, 140)}`);
+        throw new Error(`Could not locate JSON object in model output: ${cleaned.slice(0, 140)}`);
       }
       parsed = JSON.parse(match[0]);
     }
 
     if (!parsed || typeof parsed !== 'object') {
-      throw new Error('Nano output did not parse into an object.');
+      throw new Error('Model output did not parse into an object.');
     }
 
     const ef = clampScore(parsed.engagement_farming ?? parsed.engagementFarming ?? 0);
@@ -164,7 +249,7 @@
     const reason = truncate(
       typeof parsed.reason === 'string' && parsed.reason.trim()
         ? parsed.reason
-        : 'Rated by Gemini Nano.',
+        : 'Rated by Gemini.',
       160
     );
 
@@ -498,6 +583,34 @@
     const info = browserInfo || detectChromeInfo();
     const chromeMajor = info.chromeMajor ?? null;
     const preferred = status.preferredBackend || 'auto';
+
+    if (preferred === 'gemini_api' || status.activeEngine === 'gemini_api') {
+      if (status.missingApiKey) {
+        return {
+          code: 'missing_api_key',
+          headline: 'Gemini API key required',
+          steps: [
+            'Create or copy an API key from Google AI Studio.',
+            'Paste your key into the Gemini API Key box above and click Save.'
+          ],
+          actions: [
+            { label: 'Get Gemini API Key', url: 'https://aistudio.google.com/apikey' }
+          ]
+        };
+      }
+      return {
+        code: 'gemini_api_error',
+        headline: 'Gemini API connection issue',
+        steps: [
+          'Double-check that your Gemini API key is valid and has access to the selected model.',
+          'Click Save & Verify above after updating your key or model.'
+        ],
+        actions: [
+          { label: 'Open Google AI Studio', url: 'https://aistudio.google.com/apikey' }
+        ]
+      };
+    }
+
     const dm = status.engines?.decision_model || {};
     const lm = status.engines?.prompt_api || {};
 
@@ -665,6 +778,8 @@
     findMostSimilarRecentPost,
     truncate,
     buildPostPrompt,
+    buildGeminiRequestBody,
+    extractGeminiResponseText,
     parseModelResponse,
     parseDecisionModelResult,
     evaluateDecision,

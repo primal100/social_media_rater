@@ -118,6 +118,14 @@
   // Platform Adapters (X / Twitter & Facebook)
   // =========================================================================
 
+  function isXPostArticle(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (!el.matches('article')) return false;
+    if (el.closest('[role="dialog"]')) return false;
+    if (el.parentElement && el.parentElement.closest('article')) return false;
+    return true;
+  }
+
   const xAdapter = {
     name: 'X',
     dismissLabels: NOT_INTERESTED_LABELS,
@@ -129,35 +137,42 @@
     findPostElements(rootNode) {
       if (!rootNode || rootNode.nodeType !== Node.ELEMENT_NODE) return [];
       const results = [];
-      if (rootNode.matches('article[data-testid="tweet"]')) {
+      if (isXPostArticle(rootNode)) {
         results.push(rootNode);
       }
-      const nested = rootNode.querySelectorAll('article[data-testid="tweet"]');
+      const nested = rootNode.querySelectorAll('article');
       for (const el of nested) {
-        results.push(el);
+        if (isXPostArticle(el)) {
+          results.push(el);
+        }
       }
       return results;
     },
 
     findAllVisiblePosts() {
-      return Array.from(document.querySelectorAll('article[data-testid="tweet"]'));
+      return Array.from(document.querySelectorAll('article')).filter(isXPostArticle);
     },
 
     findEnclosingPost(node) {
       if (!node || node.nodeType !== Node.ELEMENT_NODE) return null;
-      return node.closest('article[data-testid="tweet"]');
+      let cur = node.closest('article');
+      while (cur && cur.parentElement && cur.parentElement.closest('article')) {
+        cur = cur.parentElement.closest('article');
+      }
+      return isXPostArticle(cur) ? cur : null;
     },
 
     findMenuButton(article) {
       return (
         article.querySelector('[data-testid="caret"]') ||
-        article.querySelector('button[aria-label="More"]')
+        article.querySelector('button[aria-label="More"]') ||
+        article.querySelector('button[aria-label*="More" i]')
       );
     },
 
     findOpenMenuItems() {
       const items = document.querySelectorAll(
-        '[role="menu"] [role="menuitem"], [data-testid="Dropdown"] [role="menuitem"]'
+        '[role="menu"] [role="menuitem"], [data-testid="Dropdown"] [role="menuitem"], [role="menu"] button'
       );
       return Array.from(items).filter((el) => el.offsetParent !== null);
     },
@@ -169,8 +184,34 @@
         const handleMatch = (userNameEl.textContent || '').match(/@[A-Za-z0-9_]+/);
         author = handleMatch ? handleMatch[0] : (userNameEl.textContent || '').trim().slice(0, 50);
       }
+      if (!author) {
+        for (const link of article.querySelectorAll('a[href^="/"]')) {
+          const t = (link.textContent || '').trim();
+          if (/^@[A-Za-z0-9_]+$/.test(t)) {
+            author = t;
+            break;
+          }
+        }
+      }
+      if (!author) {
+        const followBtn = article.querySelector('button[aria-label^="Follow @"]');
+        if (followBtn) {
+          const m = (followBtn.getAttribute('aria-label') || '').match(/@[A-Za-z0-9_]+/);
+          if (m) author = m[0];
+        }
+      }
 
-      const tweetTextNodes = Array.from(article.querySelectorAll('[data-testid="tweetText"]'));
+      let tweetTextNodes = Array.from(article.querySelectorAll('[data-testid="tweetText"]'));
+      if (tweetTextNodes.length === 0) {
+        // Newer X web frontend uses semantic <div lang="..." dir="auto"> without data-testid
+        const langNodes = Array.from(article.querySelectorAll('div[lang], p[lang]')).filter(
+          (el) => !el.closest('.nanox-bar, button, nav') && (el.innerText || el.textContent || '').trim().length > 0
+        );
+        tweetTextNodes = langNodes.filter(
+          (el) => !langNodes.some((other) => other !== el && other.contains(el))
+        );
+      }
+
       let text = tweetTextNodes[0]
         ? (tweetTextNodes[0].innerText || tweetTextNodes[0].textContent || '').trim()
         : '';
@@ -201,10 +242,18 @@
         if (m) statusId = m[1];
       }
       if (!statusId) {
-        const link = article.querySelector('a[href*="/status/"]');
-        if (link) {
-          const m = (link.getAttribute('href') || '').match(/\/status\/(\d+)/);
+        const statusLinks = Array.from(article.querySelectorAll('a[href*="/status/"]'));
+        const directLink =
+          statusLinks.find((l) => /\/status\/\d+\/?$/.test(l.getAttribute('href') || '')) ||
+          statusLinks[0];
+        if (directLink) {
+          const href = directLink.getAttribute('href') || '';
+          const m = href.match(/\/status\/(\d+)/);
           if (m) statusId = m[1];
+          if (!author) {
+            const authorMatch = href.match(/^\/([A-Za-z0-9_]+)\/status\//);
+            if (authorMatch) author = `@${authorMatch[1]}`;
+          }
         }
       }
 
@@ -215,12 +264,17 @@
 
       const hasMedia = Boolean(
         article.querySelector(
-          '[data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="card.wrapper"], [data-testid="cardPoll"]'
+          '[data-testid="tweetPhoto"], [data-testid="videoPlayer"], [data-testid="card.wrapper"], [data-testid="cardPoll"], video, img[src*="pbs.twimg.com/media"], img[src*="pbs.twimg.com/ext_tw_video_thumb"], img[src*="pbs.twimg.com/card_img"]'
         )
       );
 
-      const getMetric = (testId) => {
-        const el = article.querySelector(`[data-testid="${testId}"]`);
+      const getMetric = (testId, ariaPattern) => {
+        let el = article.querySelector(`[data-testid="${testId}"]`);
+        if (!el && ariaPattern) {
+          el = Array.from(article.querySelectorAll('button[aria-label]')).find((btn) =>
+            ariaPattern.test(btn.getAttribute('aria-label') || '')
+          );
+        }
         if (!el) return '';
         const t = (el.textContent || '').trim();
         if (t) return t;
@@ -230,9 +284,9 @@
       };
 
       const metrics = {
-        replies: getMetric('reply'),
-        reposts: getMetric('retweet'),
-        likes: getMetric('like')
+        replies: getMetric('reply', /\brepl(?:y|ies)\b/i),
+        reposts: getMetric('retweet', /\brepost/i),
+        likes: getMetric('like', /\blike/i)
       };
 
       const focalMatch = window.location.pathname.match(/\/status\/(\d+)/);
@@ -570,7 +624,7 @@
       bar.addEventListener('click', (e) => {
         e.stopPropagation();
       });
-      postEl.appendChild(bar);
+      postEl.prepend(bar);
     }
     bar.dataset.postId = postId;
     return bar;
@@ -635,11 +689,11 @@
     const dot = document.createElement('span');
     dot.className = 'nanox-dot';
     brand.appendChild(dot);
-    brand.appendChild(document.createTextNode('Nano'));
+    brand.appendChild(document.createTextNode('Gemini'));
 
     const text = document.createElement('span');
     text.className = 'nanox-reason';
-    text.textContent = 'Scoring post on-device…';
+    text.textContent = 'Scoring post with Gemini…';
 
     bar.appendChild(brand);
     bar.appendChild(text);
@@ -653,7 +707,7 @@
 
     const brand = document.createElement('span');
     brand.className = 'nanox-brand';
-    brand.textContent = 'Nano';
+    brand.textContent = 'Gemini';
 
     const tag = document.createElement('span');
     tag.className = 'nanox-status-tag nanox-status-error';
@@ -712,30 +766,37 @@
     const dot = document.createElement('span');
     dot.className = 'nanox-dot';
     brand.appendChild(dot);
-    const engineLabel = cached.model === 'decision-model' ? 'Decision' : 'Nano';
+    const engineLabel =
+      cached.model === 'decision-model'
+        ? 'Decision'
+        : cached.model === 'gemini-nano'
+          ? 'Nano'
+          : 'Gemini';
     brand.appendChild(document.createTextNode(engineLabel));
     brand.title =
       cached.model === 'decision-model'
         ? 'Scored locally via Chrome DecisionModel (Decisions API)'
-        : 'Scored locally via Chrome Gemini Nano (Prompt API)';
+        : cached.model === 'gemini-nano'
+          ? 'Scored locally via Chrome Gemini Nano (Prompt API)'
+          : `Scored via Gemini API (${cached.model || settings.geminiModel})`;
 
     const pills = document.createElement('span');
     pills.className = 'nanox-pills';
-    const efPill = createPill('EF', scores.engagement_farming, 'engagement_farming');
-    efPill.title = `Engagement Farming: ${scores.engagement_farming}/100`;
-    const rbPill = createPill('RB', scores.ragebait, 'ragebait');
-    rbPill.title = `Ragebait: ${scores.ragebait}/100`;
-    const repPill = createPill('REP', scores.repetitiveness, 'repetitiveness');
-    repPill.title = `Repetitiveness: ${scores.repetitiveness}/100`;
+    const efPill = createPill('Engage Bait', scores.engagement_farming, 'engagement_farming');
+    efPill.title = `Engagement Bait (${scores.engagement_farming}/100): Clickbait hooks, reply/DM giveaways, or manufactured engagement tactics.`;
+    const rbPill = createPill('Ragebait', scores.ragebait, 'ragebait');
+    rbPill.title = `Ragebait (${scores.ragebait}/100): Deliberately inflammatory, polarizing, or outrage-maximizing framing.`;
+    const repPill = createPill('Repetitive', scores.repetitiveness, 'repetitiveness');
+    repPill.title = `Repetitive (${scores.repetitiveness}/100): Overused clichés, recycled templates, or similarity to recent posts in your feed.`;
     const abuScore = scores.abusive ?? 0;
-    const abuPill = createPill('ABU', abuScore, 'abusive');
-    abuPill.title = `Abusive: ${abuScore}/100`;
+    const abuPill = createPill('Abusive', abuScore, 'abusive');
+    abuPill.title = `Abusive (${abuScore}/100): Personal attacks, harassment, bullying, slurs, or targeted cruelty.`;
     const slopScore = scores.ai_slop ?? 0;
-    const slopPill = createPill('SLOP', slopScore, 'ai_slop');
-    slopPill.title = `AI Slop: ${slopScore}/100`;
+    const slopPill = createPill('AI Slop', slopScore, 'ai_slop');
+    slopPill.title = `AI Slop (${slopScore}/100): Low-effort, hollow, formulaic AI-generated filler or synthetic sympathy bait.`;
     const aigScore = scores.ai_generated ?? 0;
-    const aigPill = createPill('AIG', aigScore, 'ai_generated');
-    aigPill.title = `AI-Generated: ${aigScore}/100`;
+    const aigPill = createPill('AI-Written', aigScore, 'ai_generated');
+    aigPill.title = `AI-Written (${aigScore}/100): Likelihood the post was drafted by an AI model (label only).`;
 
     pills.appendChild(efPill);
     pills.appendChild(rbPill);
@@ -747,7 +808,7 @@
     const reason = document.createElement('span');
     reason.className = 'nanox-reason';
     reason.textContent = scores.reason;
-    reason.title = `${scores.reason} (EF ${scores.engagement_farming}, RB ${scores.ragebait}, REP ${scores.repetitiveness}, ABU ${abuScore}, SLOP ${slopScore}, AIG ${aigScore})`;
+    reason.title = `${scores.reason} (Engage Bait ${scores.engagement_farming}, Ragebait ${scores.ragebait}, Repetitive ${scores.repetitiveness}, Abusive ${abuScore}, AI Slop ${slopScore}, AI-Written ${aigScore})`;
 
     const actions = document.createElement('span');
     actions.className = 'nanox-actions';
@@ -1056,8 +1117,8 @@
       inFlightRequests.delete(postId);
 
       if (!res || !res.ok || !res.scores) {
-        const errMsg = res?.error || 'On-device AI could not rate this post.';
-        if (/download|initialize|unavailable|not exposed/i.test(errMsg)) {
+        const errMsg = res?.error || 'Gemini API could not rate this post.';
+        if (/api key|download|initialize|unavailable|not exposed/i.test(errMsg)) {
           aiReadyState = /download|initialize/i.test(errMsg) ? 'downloadable' : 'unavailable';
           showSetupToast(errMsg);
         }
@@ -1070,7 +1131,7 @@
       aiReadyState = 'available';
       const entry = {
         scores: res.scores,
-        model: res.model || 'gemini-nano',
+        model: res.model || settings.geminiModel,
         feedSimilarity: similarity,
         timestamp: Date.now()
       };
@@ -1146,8 +1207,8 @@
           observePostsIn(node);
         }
       }
-      // Facebook often inserts an empty article shell first and hydrates message content moments later
-      if (PLATFORM === 'facebook' && mutation.target && mutation.target.nodeType === Node.ELEMENT_NODE) {
+      // Platforms often insert an empty article shell first and hydrate message content moments later
+      if (mutation.target && mutation.target.nodeType === Node.ELEMENT_NODE) {
         const enclosing = adapter.findEnclosingPost(mutation.target);
         if (enclosing && !hydratedElements.has(enclosing)) {
           intersectionObserver.observe(enclosing);
@@ -1159,11 +1220,20 @@
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== 'local' || !changes.settings) return;
     const prevBackend = settings.modelBackend;
+    const prevApiKey = settings.geminiApiKey;
+    const prevModel = settings.geminiModel;
     settings = { ...DEFAULT_SETTINGS, ...(changes.settings.newValue || {}) };
 
-    if (prevBackend !== settings.modelBackend) {
+    if (
+      prevBackend !== settings.modelBackend ||
+      prevApiKey !== settings.geminiApiKey ||
+      prevModel !== settings.geminiModel
+    ) {
       aiReadyState = 'unknown';
       setupToastShown = false;
+      if (prevModel !== settings.geminiModel) {
+        scoreCache.clear();
+      }
     }
 
     if (!isPlatformEnabled() || !settings.autoDismissEnabled) {
@@ -1207,7 +1277,7 @@
       if (isPlatformEnabled() && (aiReadyState === 'downloadable' || aiReadyState === 'unavailable')) {
         const guidance = buildSetupGuidance(statusResp.status, detectChromeInfo(navigator));
         const msg = guidance
-          ? `${guidance.headline}. Open the Nano Feed Guard toolbar icon for one-click setup links.`
+          ? `${guidance.headline}. Open the Nano Feed Guard toolbar icon to configure it.`
           : statusResp.status.detail;
         showSetupToast(msg);
       }

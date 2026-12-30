@@ -131,10 +131,51 @@ h2 {
 }
 
 .setup-guide[data-code="download_needed"],
-.setup-guide[data-code="downloading"] {
+.setup-guide[data-code="downloading"],
+.setup-guide[data-code="missing_api_key"] {
   background: rgba(245, 158, 11, 0.1);
   border-color: rgba(245, 158, 11, 0.35);
   color: #fde68a;
+}
+
+.api-key-group {
+  margin-top: 8px;
+}
+
+.field-label {
+  display: block;
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.api-key-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.text-input {
+  flex: 1;
+  min-width: 0;
+  background: #0f172a;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 7px;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.text-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.btn-compact {
+  padding: 5px 8px;
+  font-size: 11.5px;
+  flex-shrink: 0;
 }
 
 .setup-headline {

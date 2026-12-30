@@ -1,6 +1,6 @@
 # Nano Feed Guard (X & Facebook)
 
-A Manifest V3 Chrome extension that uses Chrome's built-in on-device AI — preferring the **Decisions API (`window.DecisionModel`)** for fast single-pass logit scoring and falling back automatically to the **Prompt API (`LanguageModel` / Gemini Nano)** — to score posts as they appear in your **X (formerly Twitter)** and **Facebook** feeds for:
+A Manifest V3 Chrome extension that uses the **Gemini API** (with your own API key from Google AI Studio; local on-device Chrome models are currently turned off) to score posts as they appear in your **X (formerly Twitter)** and **Facebook** feeds for:
 
 - **Engagement Farming** (`0–100`, `EF`) — clickbait hooks, reply/DM giveaways, "type AMEN" / share-if-you-agree bait, fake polls, sensationalist thread-bait
 - **Ragebait** (`0–100`, `RB`) — deliberately inflammatory, polarizing, outrage-maximizing posts
@@ -58,26 +58,20 @@ Posts are visually highlighted by category and severity, annotated with an inlin
 
 ## Setup & Installation
 
-### 1. Enable Chrome Built-in AI (Decisions API and/or Prompt API)
-Requires **Google Chrome** (desktop) with Built-in AI enabled:
-- **Decisions API (`DecisionModel`, fastest — Dev Trial / Canary M157+):**
-  - Open `chrome://flags/#decisions-api` and set it to **Enabled**.
-- **Prompt API (`LanguageModel` / Gemini Nano — broader Chrome support & automatic fallback):**
-  - Open `chrome://flags/#optimization-guide-on-device-model` and set it to **Enabled BypassPerfRequirement** (or **Enabled**).
-  - Open `chrome://flags/#prompt-api-for-gemini-nano` and set it to **Enabled**.
-- Restart Chrome.
-
-*(In `Auto` engine mode, the extension uses `DecisionModel` whenever available and falls back seamlessly to `LanguageModel`.)*
+### 1. Get a Gemini API Key
+1. Open [Google AI Studio](https://aistudio.google.com/apikey) and create or copy a Gemini API key.
 
 ### 2. Load the Extension
 1. Open `chrome://extensions` in Chrome.
 2. Enable **Developer mode** (top-right toggle).
 3. Click **Load unpacked** and select this repository folder.
 
-### 3. Initialize On-Device AI
+### 3. Configure Your API Key
 1. Click the **Nano Feed Guard** icon in Chrome's toolbar.
-2. If the status shows **Download Needed**, click **Download Model** (Chrome requires a user click to start downloading on-device model weights) and wait for the progress bar to reach 100%.
-3. Once ready, open or refresh [x.com](https://x.com) or [facebook.com](https://www.facebook.com).
+2. Paste your **Gemini API Key**, choose your preferred model (default: `gemini-2.5-flash-lite`), and click **Save**.
+3. Open or refresh [x.com](https://x.com) or [facebook.com](https://www.facebook.com).
+
+*(Note: Local on-device Chrome AI models in `src/offscreen.js` are currently turned off while using the Gemini API.)*
 
 ---
 
