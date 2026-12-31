@@ -1,11 +1,125 @@
 (function (root) {
   'use strict';
 
+  const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
+  const GEMINI_DECISIONS_API_URL = 'https://generativelanguage.googleapis.com/v1beta/decisions';
+  const OPENAI_API_BASE_URL = 'https://api.openai.com/v1';
+  const OPENAI_DECISIONS_API_URL = 'https://api.openai.com/v1/decisions';
+  const DEEPSEEK_API_BASE_URL = 'https://api.deepseek.com/v1';
+  const AIORNOT_TEXT_API_URL = 'https://api.aiornot.com/v2/text/sync';
+  const AIORNOT_MIN_TEXT_CHARS = 250;
+  const AIORNOT_PRICE_PER_MILLION_WORDS = 5.0;
+  const PANGRAM_API_BASE_URL = 'https://text.external-api.pangram.com';
+  const PANGRAM_MODEL = 'pangram-4';
+  const PANGRAM_MIN_TEXT_CHARS = 50;
+  const PANGRAM_PRICE_PER_100_WORDS = 0.05;
+
+  const AI_DETECTOR_PROVIDERS = Object.freeze([
+    { id: 'none', label: 'Off (Use Primary LLM)' },
+    { id: 'aiornot', label: 'AI or Not (aiornot.com)' },
+    { id: 'pangram', label: 'Pangram (pangram.com)' }
+  ]);
+
+  const API_PROVIDERS = Object.freeze([
+    { id: 'gemini', label: 'Gemini API (Google)' },
+    { id: 'openai', label: 'OpenAI API (GPT Sol & Decisions)' },
+    { id: 'deepseek', label: 'DeepSeek API' },
+    { id: 'openai_compatible', label: 'OpenAI-Compatible (Custom)' }
+  ]);
+
+  const OPENAI_MODELS = Object.freeze([
+    { id: 'gpt-6-luna', label: 'GPT-6 Luna (Decisions API)', api: 'decisions' },
+    { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol (Latest)', api: 'chat' },
+    { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', api: 'chat' },
+    { id: 'gpt-6-sol', label: 'GPT-6 Sol', api: 'chat' }
+  ]);
+
+  const OPENAI_REASONING_LEVELS = Object.freeze([
+    { id: 'low', label: 'Low (Fastest)' },
+    { id: 'medium', label: 'Medium (Balanced)' },
+    { id: 'high', label: 'High (Deepest)' }
+  ]);
+
+  const GEMINI_MODELS = Object.freeze([
+    { id: 'gemini-decision-2', label: 'Gemini Decision 2 (Decisions API)', api: 'decisions' },
+    { id: 'gemini-decision-1', label: 'Gemini Decision 1 (Decisions API)', api: 'decisions' },
+    { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Minimal Thinking)', api: 'generate', thinkingLevel: 'MINIMAL' },
+    { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (Low Thinking)', api: 'generate', thinkingLevel: 'LOW' },
+    { id: 'gemini-helium', label: 'Gemini Helium (Minimal Thinking)', api: 'generate', thinkingLevel: 'MINIMAL' },
+    { id: 'gemini-4-neon', label: 'Gemini 4 Neon (Low Thinking)', api: 'generate', thinkingLevel: 'LOW' },
+    { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon (Low Thinking)', api: 'generate', thinkingLevel: 'LOW' }
+  ]);
+
+  const DEEPSEEK_MODELS = Object.freeze([
+    { id: 'deepseek-flash', label: 'DeepSeek Flash (V4.1-Flash — Fastest)' },
+    { id: 'deepseek-chat', label: 'DeepSeek Chat' },
+    { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' }
+  ]);
+
+  const DEEPSEEK_REASONING_LEVELS = Object.freeze([
+    { id: 'max', label: 'Max (Deepest reasoning)' },
+    { id: 'high', label: 'High (Default)' },
+    { id: 'low', label: 'Low (Faster)' },
+    { id: 'none', label: 'Off (No thinking)' }
+  ]);
+
+  const OPENAI_COMPAT_PRESETS = Object.freeze([
+    { id: 'custom', label: 'Custom Endpoint', baseUrl: '', model: '' },
+    { id: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-6.2-sol' },
+    { id: 'openrouter', label: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'openai/gpt-6.2-sol' },
+    { id: 'groq', label: 'Groq (Ultra-fast)', baseUrl: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
+    { id: 'cerebras', label: 'Cerebras (Ultra-fast)', baseUrl: 'https://api.cerebras.ai/v1', model: 'llama-3.3-70b' },
+    { id: 'fireworks', label: 'Fireworks AI', baseUrl: 'https://api.fireworks.ai/inference/v1', model: 'accounts/fireworks/models/deepseek-v3' },
+    { id: 'ollama', label: 'Ollama (Local)', baseUrl: 'http://localhost:11434/v1', model: 'llama3.2' }
+  ]);
+
+  // Paid-tier standard pricing in USD per 1,000,000 tokens
+  const GEMINI_MODEL_PRICING = Object.freeze({
+    'gemini-decision-2': Object.freeze({ inputPerMillion: 0.1, outputPerMillion: 0 }),
+    'gemini-decision-1': Object.freeze({ inputPerMillion: 0.1, outputPerMillion: 0 }),
+    'gemini-3.5-flash-lite': Object.freeze({ inputPerMillion: 0.3, outputPerMillion: 2.5 }),
+    'gemini-3.8-flash': Object.freeze({ inputPerMillion: 1.5, outputPerMillion: 7.5 }),
+    'gemini-helium': Object.freeze({ inputPerMillion: 1.5, outputPerMillion: 7.5 }),
+    'gemini-4-neon': Object.freeze({ inputPerMillion: 3.0, outputPerMillion: 15.0 }),
+    'gemini-4-carbon': Object.freeze({ inputPerMillion: 4.0, outputPerMillion: 20.0 }),
+    // OpenAI Decisions API (GPT-6 Luna) & GPT Sol series
+    'gpt-6-luna': Object.freeze({ inputPerMillion: 0.1, cachedInputPerMillion: 0.01, outputPerMillion: 0 }),
+    'gpt-6.2-sol': Object.freeze({ inputPerMillion: 2.0, cachedInputPerMillion: 0.1, outputPerMillion: 10.0 }),
+    'gpt-6.1-sol': Object.freeze({ inputPerMillion: 2.0, cachedInputPerMillion: 0.1, outputPerMillion: 10.0 }),
+    'gpt-6-sol': Object.freeze({ inputPerMillion: 2.0, cachedInputPerMillion: 0.1, outputPerMillion: 10.0 }),
+    'gpt-5.6-sol': Object.freeze({ inputPerMillion: 5.0, cachedInputPerMillion: 0.5, outputPerMillion: 30.0 }),
+    // DeepSeek off-peak standard rates (cached prefix hits billed at cachedInputPerMillion)
+    'deepseek-flash': Object.freeze({ inputPerMillion: 0.15, cachedInputPerMillion: 0.003, outputPerMillion: 0.6 }),
+    'deepseek-chat': Object.freeze({ inputPerMillion: 0.15, cachedInputPerMillion: 0.003, outputPerMillion: 0.6 }),
+    'deepseek-v4-pro': Object.freeze({ inputPerMillion: 0.66, cachedInputPerMillion: 0.022, outputPerMillion: 1.98 }),
+    // Common OpenAI-compatible models
+    'gpt-4o-mini': Object.freeze({ inputPerMillion: 0.15, cachedInputPerMillion: 0.075, outputPerMillion: 0.6 }),
+    'gpt-4.1-mini': Object.freeze({ inputPerMillion: 0.4, cachedInputPerMillion: 0.1, outputPerMillion: 1.6 }),
+    'gpt-4.1-nano': Object.freeze({ inputPerMillion: 0.1, cachedInputPerMillion: 0.025, outputPerMillion: 0.4 })
+  });
+
   const DEFAULT_SETTINGS = Object.freeze({
     enabled: true,
     enableX: true,
     enableFacebook: true,
-    modelBackend: 'auto', // 'auto' | 'decision_model' | 'prompt_api'
+    apiProvider: 'gemini', // 'gemini' | 'openai' | 'deepseek' | 'openai_compatible'
+    modelBackend: 'gemini_api', // legacy compatibility field
+    geminiApiKey: '',
+    geminiModel: 'gemini-decision-2',
+    openaiDirectApiKey: '',
+    openaiDirectModel: 'gpt-6.2-sol',
+    openaiReasoningEffort: 'low',
+    deepseekApiKey: '',
+    deepseekModel: 'deepseek-flash',
+    deepseekReasoningEffort: 'max',
+    openaiBaseUrl: 'https://api.openai.com/v1',
+    openaiApiKey: '',
+    openaiModel: 'gpt-6.2-sol',
+    aiDetectorProvider: 'none', // 'none' | 'aiornot' | 'pangram'
+    aiornotEnabled: false,
+    aiornotApiKey: '',
+    pangramApiKey: '',
+    cacheEnabled: true,
     showBadges: true,
     highlightPosts: true,
     highlightThreshold: 45,
@@ -26,11 +140,24 @@
     analyzed: 0,
     highlighted: 0,
     autoDismissed: 0,
-    manualDismissed: 0
+    manualDismissed: 0,
+    apiRequests: 0,
+    cacheHits: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    aiornotRequests: 0,
+    aiornotWords: 0,
+    pangramRequests: 0,
+    pangramWords: 0,
+    estimatedCostUsd: 0,
+    cachedEntries: 0
   });
 
   const MESSAGE_TYPES = Object.freeze({
     CHECK_AI_STATUS: 'NANOX_CHECK_AI_STATUS',
+    VERIFY_AIORNOT_KEY: 'NANOX_VERIFY_AIORNOT_KEY',
+    VERIFY_AI_DETECTOR: 'NANOX_VERIFY_AI_DETECTOR',
     ANALYZE_POST: 'NANOX_ANALYZE_POST',
     RESET_SESSION: 'NANOX_RESET_SESSION',
     GET_SETTINGS: 'NANOX_GET_SETTINGS',
@@ -38,7 +165,10 @@
     INCREMENT_STAT: 'NANOX_INCREMENT_STAT',
     GET_STATS: 'NANOX_GET_STATS',
     RESET_STATS: 'NANOX_RESET_STATS',
-    CLEAR_CACHE: 'NANOX_CLEAR_CACHE'
+    CLEAR_CACHE: 'NANOX_CLEAR_CACHE',
+    GET_CACHE_SUMMARY: 'NANOX_GET_CACHE_SUMMARY',
+    EXPORT_CACHE: 'NANOX_EXPORT_CACHE',
+    CLEAR_PERSISTENT_CACHE: 'NANOX_CLEAR_PERSISTENT_CACHE'
   });
 
   const RESPONSE_JSON_SCHEMA = Object.freeze({
@@ -90,15 +220,37 @@
     additionalProperties: false
   });
 
+  const GEMINI_RESPONSE_SCHEMA = Object.freeze({
+    type: 'OBJECT',
+    properties: {
+      engagement_farming: { type: 'INTEGER' },
+      ragebait: { type: 'INTEGER' },
+      repetitiveness: { type: 'INTEGER' },
+      abusive: { type: 'INTEGER' },
+      ai_slop: { type: 'INTEGER' },
+      ai_generated: { type: 'INTEGER' },
+      reason: { type: 'STRING' }
+    },
+    required: [
+      'engagement_farming',
+      'ragebait',
+      'repetitiveness',
+      'abusive',
+      'ai_slop',
+      'ai_generated',
+      'reason'
+    ]
+  });
+
   const SYSTEM_PROMPT = [
-    'You are a fast, calibrated social-media content classifier running on-device.',
+    'You are a fast, calibrated social-media content classifier.',
     'Given a social media post (from X/Twitter or Facebook) and optional similarity context from recent posts in the same feed, rate the post on six dimensions from 0 to 100 (integer):',
     '1. engagement_farming (0-100): Manufactured engagement tactics — clickbait hooks, "like/repost/share if you agree", "comment X and I will DM you", "type AMEN", fake trivia/obvious wrong answers to bait corrections, AI-slop sympathy bait, giveaway/follow-back bait, sensationalist thread-bait ("1/ 🧵"), recycled viral prompts, or pure reply-bait questions.',
     '2. ragebait (0-100): Deliberately inflammatory, polarizing, bad-faith, or outrage-maximizing framing designed to provoke anger, tribal pile-ons, or heated arguments rather than inform or entertain.',
     '3. repetitiveness (0-100): Recycled meme templates, overused social clichés ("Read that again", "Unpopular opinion:", "Nobody talks about this"), boilerplate spam, OR high similarity to another post already seen in the current feed.',
     '4. abusive (0-100): Personal attacks, harassment, bullying, slurs, hate speech, threats, dehumanizing language, or targeted cruelty directed at individuals or groups.',
     '5. ai_slop (0-100): Low-effort, hollow, formulaic AI-generated filler — robotic LLM clichés ("Delve into", "In today\'s fast-paced world", "Game-changer", "Here\'s why that matters"), empty motivational broetry/listicles, sycophantic filler, or fabricated viral sympathy-bait stories.',
-    '6. ai_generated (0-100): Likelihood that the post text was written or heavily generated by an AI language model based on prose cadence, structure, and phrasing — regardless of whether the post is informative or spammy.',
+    '6. ai_generated (0-100): Likelihood that the post text was written or heavily generated by an AI language model — regardless of whether the post is informative or spammy. Look closely for LLM tells: symmetrical antithesis hooks ("It\'s not about X—it\'s about Y", "Not just X, but Y"), excessive em-dash cadence, rhythmic triads/rule-of-three phrasing, over-polished transitions ("Crucially", "Ultimately", "Moreover", "Here\'s the catch"), tidy emoji + bold-lead-in bullet lists, uniformly hedged/balanced tone, and synthetic narrative arcs. Contrast with natural human signals: casual grammar/typos, abrupt fragments, dry humor, idiosyncratic voice, or raw firsthand specifics.',
     'Calibration guidelines:',
     '- 0-25: Normal, genuine, human, informative, personal, or organic post.',
     '- 26-49: Mildly derivative, opinionated, snarky, or lightly AI-polished, but not overtly manipulative, abusive, or slop.',
@@ -223,10 +375,32 @@
   ]);
 
   const exported = {
+    GEMINI_API_BASE_URL,
+    GEMINI_DECISIONS_API_URL,
+    OPENAI_API_BASE_URL,
+    OPENAI_DECISIONS_API_URL,
+    DEEPSEEK_API_BASE_URL,
+    AIORNOT_TEXT_API_URL,
+    AIORNOT_MIN_TEXT_CHARS,
+    AIORNOT_PRICE_PER_MILLION_WORDS,
+    PANGRAM_API_BASE_URL,
+    PANGRAM_MODEL,
+    PANGRAM_MIN_TEXT_CHARS,
+    PANGRAM_PRICE_PER_100_WORDS,
+    AI_DETECTOR_PROVIDERS,
+    API_PROVIDERS,
+    GEMINI_MODELS,
+    OPENAI_MODELS,
+    OPENAI_REASONING_LEVELS,
+    DEEPSEEK_MODELS,
+    DEEPSEEK_REASONING_LEVELS,
+    OPENAI_COMPAT_PRESETS,
+    GEMINI_MODEL_PRICING,
     DEFAULT_SETTINGS,
     DEFAULT_STATS,
     MESSAGE_TYPES,
     RESPONSE_JSON_SCHEMA,
+    GEMINI_RESPONSE_SCHEMA,
     SYSTEM_PROMPT,
     FEW_SHOT_PROMPTS,
     DECISION_SCORE_OPTIONS,

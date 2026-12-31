@@ -1,6 +1,6 @@
 # AGENTS.md — Developer & Agent Guide
 
-Guidance for coding agents working in **Nano Feed Guard (X & Facebook)**, a zero-build Manifest V3 Chrome extension using Chrome's built-in on-device AI (`window.DecisionModel` + `LanguageModel` fallback).
+Guidance for coding agents working in **Feed Guard (X & Facebook)**, a zero-build Manifest V3 Chrome extension using Chrome's built-in on-device AI (`window.DecisionModel` + `LanguageModel` fallback).
 
 ---
 
