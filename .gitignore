@@ -1,7 +1,9 @@
-# Chrome extension packaging & signing keys
+# Chrome/Firefox extension packaging & signing keys
 *.crx
 *.pem
 *.zip
+*.xpi
+dist/
 
 # OS files
 .DS_Store

@@ -1,19 +1,27 @@
 {
   "manifest_version": 3,
-  "name": "Nano Feed Guard (X & Facebook)",
+  "name": "Feed Guard (X & Facebook)",
   "version": "1.2.0",
-  "description": "Uses the Gemini API to rate X and Facebook posts for engagement farming, ragebait, repetitiveness, abusive content, AI slop, and AI-generated text, highlight them, and optionally auto-dismiss.",
+  "description": "Uses Gemini, OpenAI (GPT Sol), DeepSeek, or any OpenAI-compatible API to rate X and Facebook posts for engagement farming, ragebait, repetitiveness, abusive content, AI slop, and AI-generated text, highlight them, and optionally auto-dismiss.",
   "permissions": [
-    "storage",
-    "offscreen"
+    "storage"
   ],
   "host_permissions": [
     "https://generativelanguage.googleapis.com/*",
+    "https://api.openai.com/*",
+    "https://api.deepseek.com/*",
+    "https://api.aiornot.com/*",
+    "https://text.external-api.pangram.com/*",
     "https://x.com/*",
     "https://twitter.com/*",
     "https://www.facebook.com/*",
     "https://web.facebook.com/*",
     "https://m.facebook.com/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
   ],
   "icons": {
     "16": "icons/icon16.png",
@@ -22,7 +30,7 @@
   },
   "action": {
     "default_popup": "src/popup.html",
-    "default_title": "Nano Feed Guard (X & Facebook)",
+    "default_title": "Feed Guard (X & Facebook)",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

@@ -1,6 +1,6 @@
-# Nano Feed Guard (X & Facebook)
+# Feed Guard (X & Facebook)
 
-A Manifest V3 Chrome extension that uses the **Gemini API** (with your own API key from Google AI Studio; local on-device Chrome models are currently turned off) to score posts as they appear in your **X (formerly Twitter)** and **Facebook** feeds for:
+A Manifest V3 browser extension that uses **Gemini API** (Decisions API + Generate API), **DeepSeek API**, or **any OpenAI-compatible API** (OpenAI, OpenRouter, Groq, Cerebras, Fireworks, local Ollama/vLLM, etc.) with your own API key to score posts as they appear in your **X (formerly Twitter)** and **Facebook** feeds for:
 
 - **Engagement Farming** (`0–100`, `EF`) — clickbait hooks, reply/DM giveaways, "type AMEN" / share-if-you-agree bait, fake polls, sensationalist thread-bait
 - **Ragebait** (`0–100`, `RB`) — deliberately inflammatory, polarizing, outrage-maximizing posts
@@ -17,7 +17,7 @@ Posts are visually highlighted by category and severity, annotated with an inlin
 
 - **`manifest.json`**: Manifest V3 configuration targeting `https://x.com/*`, `https://twitter.com/*`, `https://www.facebook.com/*`, `https://web.facebook.com/*`, and `https://m.facebook.com/*`.
 - **`src/offscreen.html` + `src/offscreen.js`**: Runs Chrome's on-device AI in an offscreen document context (isolated from page CSP). In `auto` mode it prefers **`window.DecisionModel`** (evaluating six structured `type: "score"` questions in a single forward pass via `model.decide()`) and automatically falls back to **`LanguageModel`** (primed `baseSession` + `session.clone()` with JSON Schema `responseConstraint`).
-- **`src/background.js`**: Service worker coordinating the offscreen document, persistent settings/stats in `chrome.storage.local`, and toolbar badge status.
+- **`src/background.js`**: Service worker (Chromium/Safari) / event page (Firefox) handling Gemini API calls, persistent local **IndexedDB** request/response caching (`FeedGuardCache`, up to 5,000 entries, API key excluded), token & estimated paid-tier cost tracking, `chrome.storage.local` settings/stats, and toolbar badge status.
 - **`src/content.js` + `src/content.css`**: Platform-aware content script with dedicated adapters for **X** (`article[data-testid="tweet"]` + `[data-testid="caret"]`) and **Facebook** (top-level `[role="article"]` / `[aria-posinset]` feed units while ignoring nested comments/dialogs + `[aria-label="Actions for this post"]`). Uses `MutationObserver` + `IntersectionObserver`, caches scores across virtualized scrolling, tracks rolling feed similarity, renders inline pills + category highlights, and runs a serialized menu-click queue with an optional undo countdown.
 - **`src/popup.html` + `src/popup.js` + `src/popup.css`**: Control panel for AI engine selection, automatic Chrome version & flag diagnostics with one-click `chrome://flags` / `chrome://settings/help` / `chrome://on-device-internals` buttons, model download progress, per-platform toggles (X & Facebook), highlighting thresholds, auto-dismiss toggle/thresholds/delay, session stats, and an inline test bench.
 
@@ -61,14 +61,40 @@ Posts are visually highlighted by category and severity, annotated with an inlin
 ### 1. Get a Gemini API Key
 1. Open [Google AI Studio](https://aistudio.google.com/apikey) and create or copy a Gemini API key.
 
-### 2. Load the Extension
-1. Open `chrome://extensions` in Chrome.
-2. Enable **Developer mode** (top-right toggle).
-3. Click **Load unpacked** and select this repository folder.
+### 2. Load or Package the Extension
 
-### 3. Configure Your API Key
-1. Click the **Nano Feed Guard** icon in Chrome's toolbar.
-2. Paste your **Gemini API Key**, choose your preferred model (default: `gemini-2.5-flash-lite`), and click **Save**.
+#### Chrome & Microsoft Edge (Desktop)
+1. Open `chrome://extensions` (Chrome) or `edge://extensions` (Edge).
+2. Enable **Developer mode**.
+3. Click **Load unpacked** and select this repository folder directly (zero-build).
+
+#### Other Desktop & Mobile Browsers
+Build the cross-browser packages with Node (zero dependencies):
+
+```bash
+node scripts/package.js
+```
+
+This creates `dist/feed-guard-chromium.zip`, `dist/feed-guard-firefox.xpi`, and unpacked directories under `dist/`:
+
+- **Firefox (Android):** Copy `dist/feed-guard-firefox.xpi` to your phone → *Settings → About Firefox* → tap the Firefox logo 5× to enable Debug mode → *Settings → Install Extension from File* → select the `.xpi`.
+- **Firefox (Desktop):** Open `about:debugging#/runtime/this-firefox` → *Load Temporary Add-on…* → select `dist/firefox/manifest.json` (or install `dist/feed-guard-firefox.xpi` in Developer Edition / Nightly).
+- **Mises / Quetta / Lemur (Android):** Install `dist/feed-guard-chromium.zip` via the browser's Extensions manager (or install from the store if published).
+- **Orion (iOS & macOS):** Enable *Chrome extensions* or *Firefox extensions* in Orion Settings, then install from `dist/feed-guard-chromium.zip` / `dist/feed-guard-firefox.xpi`.
+- **Safari (macOS & iOS):** Run Apple's converter on a Mac with Xcode:
+  ```bash
+  xcrun safari-web-extension-converter dist/chromium --project-location dist/safari
+  ```
+  Then build and run the generated Xcode project for macOS or iOS.
+
+### 3. Configure Your API Provider
+1. Click the **Feed Guard** icon in your browser toolbar.
+2. Choose your **API Provider**:
+   - **Gemini API (Google):** Paste your Gemini API key and choose a model (default: `gemini-decision-2` via the Decisions API; `gemini-decision-1`, `gemini-3.5-flash-lite`, `gemini-3.8-flash`, `gemini-helium`, `gemini-4-neon`, and `gemini-4-carbon` are also available).
+   - **OpenAI API (GPT Sol & Decisions):** Paste your OpenAI API key and choose `gpt-6-luna` (OpenAI Decisions API, single-pass 0-output-token scoring) or `gpt-6.2-sol` / `gpt-6.1-sol` / `gpt-6-sol` with Reasoning Level (`Low`, `Medium`, `High`).
+   - **DeepSeek API:** Paste your DeepSeek API key and pick `deepseek-flash`, `deepseek-chat`, or `deepseek-v4-pro` with configurable Reasoning Level (`Max`, `High`, `Low`, `Off`).
+   - **OpenAI-Compatible (Custom):** Choose a preset (OpenAI, OpenRouter, Groq, Cerebras, Fireworks, local Ollama) or enter any Base URL, Model ID, and API key (optional for `localhost`), then click **Save** to grant host permission and verify.
+   - **Dedicated AI Detection (Optional):** Choose **AI or Not** (`api.aiornot.com/v2/text/sync`, posts ≥ 250 chars, 1M words/mo free) or **Pangram** (`text.external-api.pangram.com/task`, `pangram-4`, posts ≥ 50 chars, $0.05/100 words) to replace the primary LLM's `AI-Written` (`ai_generated`) score in parallel (results cached locally in IndexedDB).
 3. Open or refresh [x.com](https://x.com) or [facebook.com](https://www.facebook.com).
 
 *(Note: Local on-device Chrome AI models in `src/offscreen.js` are currently turned off while using the Gemini API.)*

@@ -318,6 +318,9 @@
     }
   };
 
+  const IS_MOBILE_FACEBOOK =
+    PLATFORM === 'facebook' && (window.location.hostname || '').toLowerCase() === 'm.facebook.com';
+
   function isFacebookNestedOrIgnored(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
     if (el.closest('[role="dialog"]')) return true;
@@ -325,6 +328,9 @@
     if (/^(comment|reply|write a comment|loading)/i.test(ariaLabel)) return true;
     // Top-level Facebook feed posts are never nested inside another [role="article"]
     if (el.parentElement && el.parentElement.closest('[role="article"]')) return true;
+    if (IS_MOBILE_FACEBOOK && el.parentElement && el.parentElement.closest('article[data-ft]')) {
+      return true;
+    }
     return false;
   }
 
@@ -394,6 +400,17 @@
         checkPosInSet(el);
       }
 
+      // Mobile web (m.facebook.com) also renders feed posts as <article data-ft> or [data-tracking-duration-id]
+      if (IS_MOBILE_FACEBOOK) {
+        const mobileSel = 'article[data-ft], div[data-tracking-duration-id]';
+        if (rootNode.matches(mobileSel)) {
+          addCandidate(rootNode);
+        }
+        for (const el of rootNode.querySelectorAll(mobileSel)) {
+          addCandidate(el);
+        }
+      }
+
       return Array.from(candidates);
     },
 
@@ -410,6 +427,12 @@
       const posEl = node.closest('[role="feed"] [aria-posinset]');
       if (posEl && !posEl.closest('[role="dialog"]') && !posEl.querySelector('[role="article"]')) {
         return posEl;
+      }
+      if (IS_MOBILE_FACEBOOK) {
+        const mobilePost = node.closest('article[data-ft], div[data-tracking-duration-id]');
+        if (mobilePost && !isFacebookNestedOrIgnored(mobilePost)) {
+          return mobilePost;
+        }
       }
       return null;
     },
@@ -434,9 +457,10 @@
     },
 
     findOpenMenuItems() {
-      const items = document.querySelectorAll(
-        '[role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="menu"] [role="button"]'
-      );
+      const sel = IS_MOBILE_FACEBOOK
+        ? '[role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="menu"] [role="button"], [role="dialog"] [role="button"], [role="dialog"] button'
+        : '[role="menu"] [role="menuitem"], [role="menu"] [role="menuitemradio"], [role="menu"] [role="button"]';
+      const items = document.querySelectorAll(sel);
       return Array.from(items).filter((el) => el.offsetParent !== null);
     },
 
@@ -591,7 +615,7 @@
     header.className = 'nanox-toast-header';
 
     const title = document.createElement('span');
-    title.textContent = 'Nano Feed Guard';
+    title.textContent = 'Feed Guard';
 
     const closeBtn = document.createElement('button');
     closeBtn.className = 'nanox-toast-close';
@@ -677,6 +701,36 @@
     return pill;
   }
 
+  function getConfiguredModelId() {
+    if (settings.apiProvider === 'openai') {
+      return settings.openaiDirectModel || DEFAULT_SETTINGS.openaiDirectModel;
+    }
+    if (settings.apiProvider === 'deepseek') {
+      return settings.deepseekModel || DEFAULT_SETTINGS.deepseekModel;
+    }
+    if (settings.apiProvider === 'openai_compatible') {
+      return settings.openaiModel || DEFAULT_SETTINGS.openaiModel || 'custom';
+    }
+    return settings.geminiModel || DEFAULT_SETTINGS.geminiModel;
+  }
+
+  function formatModelBadgeLabel(modelId) {
+    const raw = String(modelId || '').trim();
+    if (!raw) return 'Feed Guard';
+    // Shorten long provider-prefixed IDs like "accounts/fireworks/models/deepseek-v3"
+    const parts = raw.split('/').filter(Boolean);
+    const shortName = parts.length > 1 ? parts[parts.length - 1] : raw;
+    return shortName.length > 26 ? `${shortName.slice(0, 25)}…` : shortName;
+  }
+
+  function getActiveAiDetectorName() {
+    const provider =
+      settings.aiDetectorProvider || (settings.aiornotEnabled ? 'aiornot' : 'none');
+    if (provider === 'pangram' && (settings.pangramApiKey || '').trim()) return 'Pangram';
+    if (provider === 'aiornot' && (settings.aiornotApiKey || '').trim()) return 'AI or Not';
+    return '';
+  }
+
   function renderLoadingState(postEl, postId) {
     if (!isPlatformEnabled() || !settings.showBadges) return;
     postEl.classList.add('nanox-card');
@@ -684,16 +738,22 @@
     bar.dataset.state = 'loading';
     bar.textContent = '';
 
+    const activeModel = getConfiguredModelId();
+    const modelLabel = formatModelBadgeLabel(activeModel);
+
     const brand = document.createElement('span');
     brand.className = 'nanox-brand';
     const dot = document.createElement('span');
     dot.className = 'nanox-dot';
     brand.appendChild(dot);
-    brand.appendChild(document.createTextNode('Gemini'));
+    brand.appendChild(document.createTextNode(modelLabel));
+    brand.title = `Scoring with ${activeModel}`;
 
     const text = document.createElement('span');
     text.className = 'nanox-reason';
-    text.textContent = 'Scoring post with Gemini…';
+    const detectorName = getActiveAiDetectorName();
+    const detectorSuffix = detectorName ? ` + ${detectorName}` : '';
+    text.textContent = `Scoring post with ${modelLabel}${detectorSuffix}…`;
 
     bar.appendChild(brand);
     bar.appendChild(text);
@@ -705,9 +765,11 @@
     bar.dataset.state = 'error';
     bar.textContent = '';
 
+    const activeModel = getConfiguredModelId();
     const brand = document.createElement('span');
     brand.className = 'nanox-brand';
-    brand.textContent = 'Gemini';
+    brand.textContent = formatModelBadgeLabel(activeModel);
+    brand.title = activeModel;
 
     const tag = document.createElement('span');
     tag.className = 'nanox-status-tag nanox-status-error';
@@ -766,19 +828,45 @@
     const dot = document.createElement('span');
     dot.className = 'nanox-dot';
     brand.appendChild(dot);
-    const engineLabel =
-      cached.model === 'decision-model'
-        ? 'Decision'
-        : cached.model === 'gemini-nano'
-          ? 'Nano'
-          : 'Gemini';
+    const fullModelId = cached.model || getConfiguredModelId();
+    const engineLabel = formatModelBadgeLabel(fullModelId);
     brand.appendChild(document.createTextNode(engineLabel));
-    brand.title =
-      cached.model === 'decision-model'
-        ? 'Scored locally via Chrome DecisionModel (Decisions API)'
-        : cached.model === 'gemini-nano'
-          ? 'Scored locally via Chrome Gemini Nano (Prompt API)'
-          : `Scored via Gemini API (${cached.model || settings.geminiModel})`;
+    const providerName =
+      cached.provider === 'openai'
+        ? 'OpenAI API'
+        : cached.provider === 'deepseek'
+          ? 'DeepSeek API'
+          : cached.provider === 'openai_compatible'
+            ? 'OpenAI-Compatible API'
+            : 'Gemini API';
+    brand.title = `Scored via ${providerName} (${fullModelId})${cached.cached ? ' [cached]' : ''}`;
+
+    const detector = cached.aiDetector || cached.aiornot || null;
+    let detectorBadge = null;
+    if (detector && detector.enabled) {
+      const detLabel = detector.providerLabel || 'AI or Not';
+      const detModel = detector.modelLabel || 'aiornot-text-v2';
+      if (detector.used && detector.ok) {
+        detectorBadge = document.createElement('span');
+        detectorBadge.className = 'nanox-aiornot-tag';
+        detectorBadge.textContent = `+ ${detLabel}`;
+        const detailParts = [`AI-Written scored by ${detLabel} (${detModel})`];
+        if (detector.verdict) detailParts.push(`verdict: ${detector.verdict}`);
+        if (detector.cached) detailParts.push('cached');
+        else if (detector.wordCount) detailParts.push(`${detector.wordCount} words`);
+        detectorBadge.title = detailParts.join(' · ');
+      } else if (detector.skippedReason === 'too_short') {
+        detectorBadge = document.createElement('span');
+        detectorBadge.className = 'nanox-aiornot-tag nanox-aiornot-skipped';
+        detectorBadge.textContent = `${detLabel} <${detector.minChars || 250}c`;
+        detectorBadge.title = `${detLabel} skipped: extracted post text is ${detector.charCount || 0} chars (minimum ${detector.minChars || 250}). If truncated behind "Show more", expand the post to re-score.`;
+      } else if (detector.error) {
+        detectorBadge = document.createElement('span');
+        detectorBadge.className = 'nanox-aiornot-tag nanox-aiornot-error';
+        detectorBadge.textContent = `${detLabel} err`;
+        detectorBadge.title = `${detLabel} error: ${detector.error}`;
+      }
+    }
 
     const pills = document.createElement('span');
     pills.className = 'nanox-pills';
@@ -796,7 +884,19 @@
     slopPill.title = `AI Slop (${slopScore}/100): Low-effort, hollow, formulaic AI-generated filler or synthetic sympathy bait.`;
     const aigScore = scores.ai_generated ?? 0;
     const aigPill = createPill('AI-Written', aigScore, 'ai_generated');
-    aigPill.title = `AI-Written (${aigScore}/100): Likelihood the post was drafted by an AI model (label only).`;
+    if (detector && detector.used && detector.ok) {
+      const detLabel = detector.providerLabel || 'AI or Not';
+      const detModel = detector.modelLabel || 'aiornot-text-v2';
+      aigPill.title = `AI-Written (${aigScore}/100): Scored by ${detLabel} (${detModel}, verdict: ${detector.verdict || 'unknown'}).`;
+    } else if (detector && detector.skippedReason === 'too_short') {
+      const detLabel = detector.providerLabel || 'AI or Not';
+      aigPill.title = `AI-Written (${aigScore}/100): ${detLabel} skipped (${detector.charCount}/${detector.minChars} chars minimum).`;
+    } else if (detector && detector.error) {
+      const detLabel = detector.providerLabel || 'AI or Not';
+      aigPill.title = `AI-Written (${aigScore}/100): ${detLabel} failed (${detector.error}); showing primary model score.`;
+    } else {
+      aigPill.title = `AI-Written (${aigScore}/100): Likelihood the post was drafted by an AI model (label only).`;
+    }
 
     pills.appendChild(efPill);
     pills.appendChild(rbPill);
@@ -854,6 +954,9 @@
     }
 
     bar.appendChild(brand);
+    if (detectorBadge) {
+      bar.appendChild(detectorBadge);
+    }
     bar.appendChild(pills);
     bar.appendChild(reason);
     bar.appendChild(actions);
@@ -1117,7 +1220,7 @@
       inFlightRequests.delete(postId);
 
       if (!res || !res.ok || !res.scores) {
-        const errMsg = res?.error || 'Gemini API could not rate this post.';
+        const errMsg = res?.error || 'API could not rate this post.';
         if (/api key|download|initialize|unavailable|not exposed/i.test(errMsg)) {
           aiReadyState = /download|initialize/i.test(errMsg) ? 'downloadable' : 'unavailable';
           showSetupToast(errMsg);
@@ -1131,7 +1234,11 @@
       aiReadyState = 'available';
       const entry = {
         scores: res.scores,
-        model: res.model || settings.geminiModel,
+        model: res.model || getConfiguredModelId(),
+        provider: res.provider || settings.apiProvider || 'gemini',
+        cached: Boolean(res.cached),
+        aiDetector: res.aiDetector || res.aiornot || null,
+        aiornot: res.aiornot || null,
         feedSimilarity: similarity,
         timestamp: Date.now()
       };
@@ -1207,11 +1314,28 @@
           observePostsIn(node);
         }
       }
-      // Platforms often insert an empty article shell first and hydrate message content moments later
+      // Platforms often insert an empty article shell first and hydrate message content moments later,
+      // or expand truncated long posts after clicking "Show more" / "See more".
       if (mutation.target && mutation.target.nodeType === Node.ELEMENT_NODE) {
+        if (mutation.target.closest('.nanox-bar')) continue;
         const enclosing = adapter.findEnclosingPost(mutation.target);
-        if (enclosing && !hydratedElements.has(enclosing)) {
+        if (!enclosing) continue;
+        if (!hydratedElements.has(enclosing)) {
           intersectionObserver.observe(enclosing);
+        } else {
+          const prevData = elementPostMap.get(enclosing);
+          if (prevData) {
+            const nextData = adapter.extractPostData(enclosing);
+            const prevLen = (prevData.text || '').length;
+            const nextLen = (nextData.text || '').length;
+            // Re-score if a truncated long post expanded significantly (e.g. "Show more" on X)
+            if (nextLen >= prevLen + 80 || (prevLen < 250 && nextLen >= 250)) {
+              scoreCache.delete(prevData.postId);
+              scoreCache.delete(nextData.postId);
+              hydratedElements.delete(enclosing);
+              processPostElement(enclosing);
+            }
+          }
         }
       }
     }
@@ -1219,21 +1343,32 @@
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== 'local' || !changes.settings) return;
-    const prevBackend = settings.modelBackend;
-    const prevApiKey = settings.geminiApiKey;
-    const prevModel = settings.geminiModel;
+    const prev = settings;
     settings = { ...DEFAULT_SETTINGS, ...(changes.settings.newValue || {}) };
 
-    if (
-      prevBackend !== settings.modelBackend ||
-      prevApiKey !== settings.geminiApiKey ||
-      prevModel !== settings.geminiModel
-    ) {
+    const scoringConfigChanged =
+      prev.modelBackend !== settings.modelBackend ||
+      prev.apiProvider !== settings.apiProvider ||
+      prev.geminiApiKey !== settings.geminiApiKey ||
+      prev.geminiModel !== settings.geminiModel ||
+      prev.openaiDirectApiKey !== settings.openaiDirectApiKey ||
+      prev.openaiDirectModel !== settings.openaiDirectModel ||
+      prev.openaiReasoningEffort !== settings.openaiReasoningEffort ||
+      prev.deepseekApiKey !== settings.deepseekApiKey ||
+      prev.deepseekModel !== settings.deepseekModel ||
+      prev.deepseekReasoningEffort !== settings.deepseekReasoningEffort ||
+      prev.openaiBaseUrl !== settings.openaiBaseUrl ||
+      prev.openaiApiKey !== settings.openaiApiKey ||
+      prev.openaiModel !== settings.openaiModel ||
+      prev.aiDetectorProvider !== settings.aiDetectorProvider ||
+      prev.aiornotEnabled !== settings.aiornotEnabled ||
+      prev.aiornotApiKey !== settings.aiornotApiKey ||
+      prev.pangramApiKey !== settings.pangramApiKey;
+
+    if (scoringConfigChanged) {
       aiReadyState = 'unknown';
       setupToastShown = false;
-      if (prevModel !== settings.geminiModel) {
-        scoreCache.clear();
-      }
+      scoreCache.clear();
     }
 
     if (!isPlatformEnabled() || !settings.autoDismissEnabled) {
@@ -1277,7 +1412,7 @@
       if (isPlatformEnabled() && (aiReadyState === 'downloadable' || aiReadyState === 'unavailable')) {
         const guidance = buildSetupGuidance(statusResp.status, detectChromeInfo(navigator));
         const msg = guidance
-          ? `${guidance.headline}. Open the Nano Feed Guard toolbar icon to configure it.`
+          ? `${guidance.headline}. Open the Feed Guard toolbar icon to configure it.`
           : statusResp.status.detail;
         showSetupToast(msg);
       }
